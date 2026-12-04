@@ -195,6 +195,9 @@ struct MirrorView: View {
                         .background(Color(red: 0.79, green: 0.93, blue: 0.70), in: RoundedRectangle(cornerRadius: 7))
                         .opacity(primaryDisabled ? 0.56 : 1)
                     }.buttonStyle(.plain).disabled(primaryDisabled)
+                    if model.networkRemedy != nil {
+                        WirelessRemedyButton(model: model).buttonStyle(.bordered).colorScheme(.dark)
+                    }
                     if !model.devices.isEmpty {
                         DeviceMenu(model: model, title: "选择设备").colorScheme(.dark)
                     } else {

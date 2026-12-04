@@ -17,6 +17,12 @@ xcrun swiftc -swift-version 5 -target "$arch_name-apple-macos13.0" -O \
 
 install -m 644 "$project_dir/Resources/Info.plist" "$contents/Info.plist"
 install -m 644 "$project_dir/Resources/AppIcon.icns" "$contents/Resources/AppIcon.icns"
-/usr/bin/codesign --force --sign - --timestamp=none "$app_dir"
+# A stable app identity lets macOS recognize local network consent across builds.
+# Use the unique local development identity when available.
+sign_identity="${MIRRORDESK_SIGN_IDENTITY:-}"
+if [[ -z "$sign_identity" ]]; then
+    sign_identity=$(/usr/bin/security find-identity -v -p codesigning | awk '/"Apple Development:/ { key=$2; count++ } END { if (count == 1) print key; else print "-" }')
+fi
+/usr/bin/codesign --force --sign "$sign_identity" --timestamp=none "$app_dir"
 /usr/bin/codesign --verify --strict "$app_dir"
 echo "$app_dir"

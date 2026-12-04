@@ -49,6 +49,31 @@ struct Toolchain: Equatable {
         guard let adb else { throw DeskError("请先在「工具设置」中安装 ADB。") }
         return try await Command.run(adb, arguments, input: input, environment: environment, timeout: timeout)
     }
+
+    var usesDefaultADBServer: Bool {
+        let env = environment
+        return ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT"].allSatisfy {
+            (env[$0] ?? "").isEmpty
+        }
+    }
+
+    func restartIdleADB(for endpoint: String) async throws -> Bool {
+        guard usesDefaultADBServer else { throw DeskError("当前使用自定义 ADB 服务，请在该服务所在的主机上检查网络权限。") }
+        let response = try await runADB(["devices", "-l"]).checked("检查 ADB 设备")
+        let lines = response.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let header = lines.firstIndex(of: "List of devices attached") else {
+            throw DeskError("无法确认 ADB 的设备列表，已取消重启。")
+        }
+        if AndroidDevice.parse(response).contains(where: { $0.id == endpoint && $0.ready }) { return false }
+        // Preserve even offline devices and device states this version doesn't recognize.
+        guard lines.dropFirst(header + 1).allSatisfy(\.isEmpty) else {
+            throw DeskError("ADB 仍列有设备，已取消重启。请结束相关调试并断开设备，再重试。")
+        }
+        try Task.checkCancellation()
+        _ = try await runADB(["kill-server"]).checked("停止空闲的 ADB 服务")
+        _ = try await runADB(["start-server"], timeout: 12).checked("从映台启动 ADB 服务")
+        return true
+    }
 }
 
 enum EngineInstall {

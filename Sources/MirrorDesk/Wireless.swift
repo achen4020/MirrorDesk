@@ -134,7 +134,8 @@ extension Toolchain {
             catch { connectError = error }
             try Task.checkCancellation()
             // ADB's own discovery can win this race and expose the phone by service name.
-            current = try await listedDevices()
+            do { current = try await listedDevices() }
+            catch { throw connectError ?? error }
             guard let device = online(in: current) else {
                 throw connectError ?? DeskError("设备尚未出现在 ADB 在线列表中。")
             }
@@ -157,7 +158,7 @@ extension Toolchain {
         var staleID = offlineID
         for attempt in 0..<2 {
             if let staleID { _ = try await runADB(["disconnect", staleID]).checked("清理该设备的离线连接") }
-            try await runADB(["connect", endpoint], timeout: 6).connected()
+            try await runADB(["connect", endpoint], timeout: 6).connected(to: endpoint)
             var state = ""
             for delay: UInt64 in [0, 200_000_000, 500_000_000] {
                 if delay > 0 { try await Task.sleep(nanoseconds: delay) }
@@ -177,7 +178,9 @@ extension Toolchain {
 
     func pair(at endpoint: String, code: String) async throws -> SavedWirelessDevice? {
         try WirelessAddress.validate(code: code)
-        let reply = try await runADB(["pair", endpoint], input: code, timeout: 25).checked("配对")
+        let output = try await runADB(["pair", endpoint], input: code, timeout: 25)
+        try output.checkAccess(to: endpoint)
+        let reply = try output.checked("配对")
         guard reply.lowercased().contains("successfully paired to ") else {
             throw DeskError("配对未成功。请使用手机配对弹窗中的端口和当前 6 位配对码。")
         }
@@ -204,6 +207,7 @@ extension Toolchain {
         for delay in [550, 900, 1500, 2200] {
             try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
             do { try await connect(to: endpoint); return endpoint }
+            catch let denial as ADBAddressDenial { throw denial }
             catch { last = error.localizedDescription }
         }
         throw DeskError("手机已切换到 TCP/IP 模式。请在「IP 直连」中重试 \(endpoint)。\n" + last)

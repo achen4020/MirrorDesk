@@ -1,6 +1,26 @@
 import AppKit
 import SwiftUI
 
+struct WirelessRemedyButton: View {
+    @ObservedObject var model: DeskModel
+
+    var body: some View {
+        switch model.networkRemedy {
+        case .openSettings:
+            Button("打开本地网络设置") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_LocalNetwork"),
+                   NSWorkspace.shared.open(url) { return }
+                model.report(DeskError("请打开「系统设置 → 隐私与安全性 → 本地网络」，允许映台访问。"))
+            }
+        case .restartADB:
+            Button("重启 ADB 并重试") { Task { await model.restartADBAndRetry() } }
+                .disabled(model.wifiBusy || model.scanning || model.active)
+                .help("仅在本机 ADB 的设备列表为空时重启服务，并从映台重试连接。")
+        case nil: EmptyView()
+        }
+    }
+}
+
 enum Ink {
     static func adaptive(_ day: UInt32, _ night: UInt32) -> Color {
         func make(_ hex: UInt32) -> NSColor {

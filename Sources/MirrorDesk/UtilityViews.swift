@@ -51,6 +51,7 @@ struct WirelessView: View {
                         Text(model.wifiMessage).font(.callout).textSelection(.enabled)
                         Spacer()
                     }.padding(.horizontal, 3)
+                    WirelessRemedyButton(model: model)
                 }
                 HStack {
                     Subhead(title: "已连接的无线设备")

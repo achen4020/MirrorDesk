@@ -70,9 +70,10 @@ final class MirrorDeskTests: XCTestCase {
         for port in ["0", "-1", "65536", "1.2", ""] { XCTAssertThrowsError(try WirelessAddress.port(port)) }
         XCTAssertNoThrow(try WirelessAddress.validate(code: "002350"))
         XCTAssertThrowsError(try WirelessAddress.validate(code: "１２３４５６"))
-        XCTAssertThrowsError(try CommandOutput(status: 0, text: "failed to connect to 192.168.0.2:5555").connected())
-        XCTAssertThrowsError(try CommandOutput(status: 0, text: "cannot connect to 192.168.0.2:5555: Connection refused").connected())
-        XCTAssertNoThrow(try CommandOutput(status: 0, text: "already connected to 192.168.0.2:5555").connected())
+        let endpoint = "192.168.0.2:5555"
+        XCTAssertThrowsError(try CommandOutput(status: 0, text: "failed to connect to 192.168.0.2:5555").connected(to: endpoint))
+        XCTAssertThrowsError(try CommandOutput(status: 0, text: "cannot connect to 192.168.0.2:5555: Connection refused").connected(to: endpoint))
+        XCTAssertNoThrow(try CommandOutput(status: 0, text: "already connected to 192.168.0.2:5555").connected(to: endpoint))
         let network = "6: rmnet0 inet 10.1.2.3/32\n3: wlan0 inet 192.168.0.2/24 brd 192.168.0.255 scope global wlan0"
         XCTAssertEqual(WirelessAddress.phoneWiFiIP(network), "192.168.0.2")
         XCTAssertNil(WirelessAddress.phoneWiFiIP("3: tun0 inet 10.0.0.5/32"))
@@ -370,12 +371,120 @@ final class MirrorDeskTests: XCTestCase {
         XCTAssertEqual(model.selected?.ready, true)
     }
 
-    func testPermissionFailureExplainsMacLocalNetworkAccess() {
+    func testPermissionFailureIdentifiesTheADBTarget() {
         let reply = CommandOutput(status: 0, text: "failed to connect to '192.168.8.20:5555': Operation not permitted")
-        XCTAssertThrowsError(try reply.connected()) { error in
-            XCTAssertTrue(error.localizedDescription.contains("本地网络"))
+        XCTAssertThrowsError(try reply.connected(to: "192.168.8.20:5555")) { error in
+            XCTAssertEqual((error as? ADBAddressDenial)?.endpoint, "192.168.8.20:5555")
             XCTAssertTrue(error.localizedDescription.contains("Operation not permitted"))
         }
+        XCTAssertNoThrow(try reply.checkAccess(to: "192.168.8.20:555"))
+    }
+
+    @MainActor
+    func testSavedDevicePermissionDenialStopsAutomaticAttempts() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let endpoint = "192.0.2.59:41517"
+        UserDefaults(suiteName: rig.suite)!.set(endpoint, forKey: "selectedID")
+        try rig.write("", to: "deny-connect")
+        var checked = [String]()
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
+                              probe: { checked.append($0); return .localNetworkDenied })
+        await model.scan()
+        XCTAssertEqual(checked, [endpoint])
+        XCTAssertEqual(model.networkRemedy, .openSettings)
+        XCTAssertFalse(model.wifiMessage.contains("同一 Wi-Fi"))
+        XCTAssertTrue(model.wifiMessage.contains("本地网络"))
+        // The normal retry delay after the first failure is five seconds.
+        try await Task.sleep(nanoseconds: 5_100_000_000)
+        await model.scan()
+        XCTAssertEqual(checked, [endpoint])
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("deny-connect"))
+        await model.scan(manual: true)
+        XCTAssertEqual(model.selectedID, endpoint)
+        XCTAssertNil(model.networkRemedy)
+        XCTAssertFalse(try rig.trace().contains("kill-server"))
+    }
+
+    @MainActor
+    func testReachableEndpointCanRepairIdleLocalADBAndReconnect() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        try rig.write("", to: "deny-connect")
+        try rig.write("", to: "no-usb")
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
+                              probe: { _ in .reachable })
+        model.host = "192.0.2.59"
+        model.connectPort = "41517"
+        await model.wirelessAction()
+        XCTAssertEqual(model.networkRemedy, .restartADB)
+        XCTAssertFalse(try rig.trace().contains("kill-server"))
+        await model.restartADBAndRetry()
+        XCTAssertEqual(model.selectedID, "192.0.2.59:41517", model.wifiMessage)
+        XCTAssertNil(model.networkRemedy)
+        let trace = try rig.trace().components(separatedBy: .newlines)
+        XCTAssertEqual(trace.filter { $0 == "kill-server" }.count, 1)
+        XCTAssertEqual(trace.filter { $0 == "start-server" }.count, 1)
+    }
+
+    @MainActor
+    func testRepairProtectsOtherDevicesAndDistinguishesAClosedPort() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        try rig.write("", to: "deny-connect")
+        var result = WirelessPath.reachable
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
+                              probe: { _ in result })
+        model.host = "192.0.2.59"
+        model.connectPort = "41517"
+        await model.wirelessAction()
+        await model.restartADBAndRetry()
+        XCTAssertFalse(try rig.trace().contains("kill-server"))
+        XCTAssertTrue(model.wifiMessage.contains("设备"))
+        result = .refused
+        await model.wirelessAction()
+        XCTAssertNil(model.networkRemedy)
+        XCTAssertTrue(model.wifiMessage.contains("41517"))
+        XCTAssertTrue(model.wifiMessage.contains("端口"))
+        XCTAssertFalse(model.wifiMessage.contains("本地网络"))
+    }
+
+    @MainActor
+    func testRepairStopsAfterOneRestartIfADBIsStillDenied() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
+                              probe: { _ in .reachable })
+        try rig.write("", to: "deny-connect")
+        try rig.write("", to: "no-usb")
+        try rig.write("", to: "deny-after-restart")
+        model.host = "192.0.2.59"
+        await model.wirelessAction()
+        await model.restartADBAndRetry()
+        XCTAssertEqual(model.networkRemedy, .openSettings)
+        XCTAssertTrue(model.wifiMessage.contains("重启后的 ADB"))
+        await model.restartADBAndRetry()
+        XCTAssertEqual(try rig.trace().components(separatedBy: .newlines).filter { $0 == "kill-server" }.count, 1)
+    }
+
+    @MainActor
+    func testRepairUsesCurrentEndpointAndPreservesUnknownTransports() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
+                              probe: { _ in .reachable })
+        try rig.write("", to: "deny-connect")
+        try rig.write("", to: "no-usb")
+        model.host = "192.0.2.59"
+        await model.wirelessAction()
+        model.connectPort = "41517"
+        await model.restartADBAndRetry()
+        XCTAssertNil(model.networkRemedy)
+        await model.wirelessAction()
+        try rig.write("", to: "other-transport")
+        await model.restartADBAndRetry()
+        XCTAssertTrue(model.wifiMessage.contains("取消重启"))
+        XCTAssertFalse(try rig.trace().contains("kill-server"))
     }
 
     @MainActor
@@ -475,7 +584,8 @@ private struct TestRig {
       devices)
         echo "List of devices attached"
         if [ -f unauthorized ]; then echo "USB-012 unauthorized transport_id:2"; exit 0; fi
-        echo "USB-012 device usb:12 model:Test_Device transport_id:2"
+        if [ ! -f no-usb ]; then echo "USB-012 device usb:12 model:Test_Device transport_id:2"; fi
+        if [ -f other-transport ]; then echo "EXTERNAL future-state"; fi
         if [ -f address ]; then
             state=device
             if [ -f offline ]; then state=offline; fi
@@ -489,6 +599,7 @@ private struct TestRig {
         if [ "$code" != "002350" ]; then echo "Failed to pair"; exit 0; fi
         if [ -f pair-guid ]; then echo "Successfully paired to $2 [guid=$(cat pair-guid)]"; else echo "Successfully paired to $2"; fi ;;
       connect)
+        if [ -f deny-connect ]; then echo "failed to connect to '$2': Operation not permitted"; exit 0; fi
         if [ -f reject-address ] && [ "$2" = "$(cat reject-address)" ]; then echo "failed to connect to $2: Connection refused"; exit 0; fi
         if [ -f offline ] && [ -f address ] && [ "$2" = "$(cat address)" ]; then echo "already connected to $2"; exit 0; fi
         if [ "$2" = "192.168.8.20:123" ]; then echo "failed to connect to $2"; exit 0; fi
@@ -498,6 +609,8 @@ private struct TestRig {
         if [ "$(cat address)" != "$2" ]; then exit 1; fi
         rm -f address offline
         echo "disconnected $2" ;;
+      kill-server) : ;;
+      start-server) if [ ! -f deny-after-restart ]; then rm -f deny-connect; fi ;;
       -s)
         case "$3" in
           shell)
