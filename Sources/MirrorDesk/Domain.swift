@@ -18,6 +18,7 @@ struct AndroidDevice: Identifiable, Equatable {
     let state: String
     let model: String
     let kind: ConnectionKind
+    var transportID: String? = nil
 
     var ready: Bool { state == "device" }
     var stateName: String {
@@ -46,7 +47,8 @@ struct AndroidDevice: Identifiable, Equatable {
             else if id.contains(":") || id.contains("._adb") { kind = .wireless }
             else { kind = .usb }
             let label = parts.first(where: { $0.hasPrefix("model:") }).map { String($0.dropFirst(6)).replacingOccurrences(of: "_", with: " ") }
-            return AndroidDevice(id: id, state: parts[1], model: label ?? id, kind: kind)
+            let transport = parts.first { $0.hasPrefix("transport_id:") }
+            return AndroidDevice(id: id, state: parts[1], model: label ?? id, kind: kind, transportID: transport)
         }
     }
 }
@@ -121,6 +123,15 @@ enum WirelessAddress {
         if inet_pton(AF_INET, host, &v4) == 1 { return "\(host):\(port)" }
         if inet_pton(AF_INET6, host, &v6) == 1 { return "[\(host)]:\(port)" }
         throw DeskError("请单独填写手机的 IP 地址，再在端口栏填写端口。")
+    }
+
+    static func parts(of address: String) -> (host: String, port: String)? {
+        guard let colon = address.lastIndex(of: ":") else { return nil }
+        var host = String(address[..<colon])
+        let port = String(address[address.index(after: colon)...])
+        guard (try? endpoint(host: host, port: port)) != nil else { return nil }
+        if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        return (host, port)
     }
 
     static func validate(code: String) throws {

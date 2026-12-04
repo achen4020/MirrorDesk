@@ -147,10 +147,13 @@ struct MirrorView: View {
         if model.tools.adb == nil { return "准备连接 Android" }
         if !model.scanError.isEmpty { return "设备服务不可用" }
         if !model.engineReady { return "准备连接 Android" }
+        if model.savedWireless != nil { return model.wifiBusy ? "正在重新连接无线设备" : "等待上次的无线设备" }
         return "等待设备连接"
     }
 
     private var heroDetail: String {
+        if model.savedWireless != nil, model.selected?.ready != true, model.scanError.isEmpty,
+           !model.wifiMessage.isEmpty { return model.wifiMessage }
         if let device = model.selected {
             if !device.ready {
                 return device.state == "unauthorized" || device.state == "authorizing" ? "请解锁手机，允许这台 Mac 进行 USB 或无线调试。" : "设备当前为" + device.stateName + "，请重新连接。"
@@ -180,11 +183,12 @@ struct MirrorView: View {
                     Button {
                         if model.active { model.stopMirror() }
                         else if !model.engineReady { model.page = .tools }
+                        else if offersReconnect { Task { await model.scan(manual: true) } }
                         else { model.startMirror() }
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: model.active ? "stop.fill" : model.engineReady ? "play.fill" : "arrow.down.circle")
-                            Text(model.active ? "停止投屏" : model.engineReady ? "开始投屏" : "设置投屏工具")
+                            Image(systemName: model.active ? "stop.fill" : offersReconnect ? "arrow.clockwise" : model.engineReady ? "play.fill" : "arrow.down.circle")
+                            Text(model.active ? "停止投屏" : offersReconnect ? "重新连接" : model.engineReady ? "开始投屏" : "设置投屏工具")
                         }
                         .font(.system(size: 12, weight: .semibold)).padding(.horizontal, 13).padding(.vertical, 7)
                         .foregroundStyle(Color(red: 0.07, green: 0.22, blue: 0.16))
@@ -212,7 +216,12 @@ struct MirrorView: View {
 
     private var primaryDisabled: Bool {
         if model.active { return model.phase == .stopping }
+        if offersReconnect { return model.scanning || model.wifiBusy || !model.installProgress.isEmpty }
         return model.wifiBusy || !model.installProgress.isEmpty || (model.engineReady && model.selected?.ready != true)
+    }
+
+    private var offersReconnect: Bool {
+        model.engineReady && model.savedWireless != nil && model.selected?.ready != true
     }
 
     private var recording: some View {

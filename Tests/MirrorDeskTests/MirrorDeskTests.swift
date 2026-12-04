@@ -195,6 +195,205 @@ final class MirrorDeskTests: XCTestCase {
         XCTAssertTrue(calls.contains("disconnect 192.168.8.20:41512"))
         XCTAssertFalse(calls.contains("002350"))
         XCTAssertFalse(model.logs.contains { $0.text.contains("002350") })
+        let relaunched = rig.model()
+        await relaunched.scan(manual: true)
+        XCTAssertNil(relaunched.savedWireless)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.folder.appendingPathComponent("address").path))
+    }
+
+    @MainActor
+    func testRelaunchRestoresWirelessDeviceAfterADBForgetsItsTransport() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let first = rig.model()
+        first.host = "192.168.8.20"
+        await first.wirelessAction()
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("address"))
+
+        let relaunched = rig.model()
+        await relaunched.scan()
+        XCTAssertEqual(relaunched.selectedID, "192.168.8.20:5555")
+        XCTAssertEqual(relaunched.selected?.ready, true)
+        XCTAssertEqual(relaunched.phase, .idle)
+    }
+
+    @MainActor
+    func testRediscoveryFollowsSameDeviceAcrossIPAndPortChanges() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let first = rig.model()
+        let old = "192.168.8.20:41512"
+        let new = "192.168.8.35:39107"
+        first.host = "192.168.8.20"
+        first.connectPort = "41512"
+        try rig.write("adb-USB-012-QXjCrW _adb-tls-connect._tcp. " + old, to: "mdns")
+        await first.wirelessAction()
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("address"))
+        try rig.write(old, to: "reject-address")
+        try rig.write("""
+        adb-USB-012-QXjCrW _adb-tls-pairing._tcp 192.168.8.35:44444
+        adb-OTHER-As34pq _adb-tls-connect._tcp 192.168.8.20:41111
+        adb-USB-012-QXjCrW _adb-tls-connect._tcp. \(new)
+        """, to: "mdns")
+
+        let relaunched = rig.model()
+        await relaunched.scan()
+        XCTAssertEqual(relaunched.selectedID, new)
+        XCTAssertEqual(relaunched.host, "192.168.8.35")
+        XCTAssertEqual(relaunched.connectPort, "39107")
+        let calls = try rig.trace()
+        XCTAssertFalse(calls.contains("connect 192.168.8.20:41111"))
+        XCTAssertFalse(calls.contains("connect 192.168.8.35:44444"))
+    }
+
+    @MainActor
+    func testOldSettingsAndManualPortDiscoveryOnlyUseConnectServiceAtEnteredIP() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: rig.suite))
+        let old = "192.168.8.20:41512"
+        prefs.set(old, forKey: "selectedID")
+        prefs.set("192.168.8.20", forKey: "wirelessHost")
+        prefs.set("41512", forKey: "wirelessPort")
+        try rig.write(old, to: "reject-address")
+        try rig.write("""
+        adb-USB-012-123456 _adb-tls-pairing._tcp. 192.168.8.20:41234
+        adb-OTHER-123456 _adb-tls-connect._tcp. 192.168.8.35:49999
+        adb-USB-012-123456 _adb-tls-connect._tcp. 192.168.8.20:39993
+        """, to: "mdns")
+        let model = rig.model()
+        await model.scan()
+        XCTAssertNil(model.selectedID)
+        model.connectPort = ""
+        await model.wirelessAction()
+        XCTAssertEqual(model.selectedID, "192.168.8.20:39993", model.wifiMessage)
+        XCTAssertEqual(model.connectPort, "39993")
+        XCTAssertEqual(model.savedWireless?.serial, "USB-012")
+        let trace = try rig.trace()
+        XCTAssertFalse(trace.contains("connect 192.168.8.20:41234"))
+        XCTAssertFalse(trace.contains("connect 192.168.8.35:49999"))
+    }
+
+    @MainActor
+    func testReassignedIPRequiresAnExplicitDeviceSelection() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let first = rig.model()
+        first.host = "192.168.8.20"
+        await first.wirelessAction()
+        try rig.write("OTHER", to: "serial")
+        let relaunched = rig.model()
+        await relaunched.scan()
+        XCTAssertTrue(relaunched.wifiError)
+        XCTAssertNil(relaunched.selectedID)
+        XCTAssertEqual(relaunched.savedWireless?.serial, "USB-012")
+        relaunched.select("192.168.8.20:5555")
+        for _ in 0..<100 where relaunched.savedWireless?.serial != "OTHER" {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(relaunched.selectedID, "192.168.8.20:5555")
+        XCTAssertEqual(relaunched.savedWireless?.serial, "OTHER")
+    }
+
+    @MainActor
+    func testAutoRetryWaitsButManualRefreshRecoversWithoutOverwritingFormEdits() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = rig.model()
+        model.host = "192.168.8.20"
+        await model.wirelessAction()
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("address"))
+        try rig.write("192.168.8.20:5555", to: "reject-address")
+        await model.scan()
+        XCTAssertTrue(model.wifiError)
+        let failures = try rig.trace().components(separatedBy: .newlines).filter { $0.hasPrefix("connect ") }.count
+        await model.scan()
+        XCTAssertEqual(try rig.trace().components(separatedBy: .newlines).filter { $0.hasPrefix("connect ") }.count, failures)
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("reject-address"))
+        model.host = "192.168.8.45"
+        await model.scan(manual: true)
+        XCTAssertEqual(model.selectedID, "192.168.8.20:5555")
+        XCTAssertEqual(model.host, "192.168.8.45")
+        XCTAssertFalse(model.wifiError)
+    }
+
+    @MainActor
+    func testPairingRemembersGUIDWhenConnectAdvertisementArrivesAfterRelaunch() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = rig.model()
+        model.wifiMethod = .pairing
+        model.host = "192.168.8.20"
+        model.pairPort = "43000"
+        model.pairCode = "002350"
+        try rig.write("adb-USB-012-123456", to: "pair-guid")
+        await model.wirelessAction()
+        try rig.write("adb-USB-012-123456 _adb-tls-connect._tcp 192.168.8.21:45001", to: "mdns")
+        let relaunched = rig.model()
+        await relaunched.scan()
+        XCTAssertEqual(relaunched.selectedID, "192.168.8.21:45001")
+        XCTAssertFalse(try rig.trace().contains("connect 192.168.8.20:43000"))
+    }
+
+    @MainActor
+    func testRecoveryReusesMDNSTransportThatAppearsDuringConnect() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = rig.model()
+        model.host = "192.168.8.20"
+        let alias = "adb-USB-012-123456._adb-tls-connect._tcp"
+        try rig.write("adb-USB-012-123456 _adb-tls-connect._tcp 192.168.8.20:5555", to: "mdns")
+        try rig.write(alias, to: "auto-alias")
+        await model.wirelessAction()
+        XCTAssertEqual(model.selectedID, alias, model.wifiMessage)
+        XCTAssertEqual(model.selected?.ready, true)
+    }
+
+    @MainActor
+    func testInterruptedWirelessMirrorRestoresTransportAndWaitsForUserToRestartMirroring() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = rig.model()
+        model.host = "192.168.8.20"
+        await model.wirelessAction()
+        model.startMirror()
+        for _ in 0..<100 where model.phase != .running { try await Task.sleep(nanoseconds: 30_000_000) }
+        XCTAssertEqual(model.phase, .running)
+        try rig.write("", to: "drop-during-mirror")
+        for _ in 0..<100 {
+            let connects = try rig.trace().components(separatedBy: .newlines).filter { $0 == "connect 192.168.8.20:5555" }
+            if model.phase == .idle && model.selected?.ready == true && connects.count == 2 { break }
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rig.folder.appendingPathComponent("address").path))
+        XCTAssertEqual(model.selected?.ready, true)
+    }
+
+    func testPermissionFailureExplainsMacLocalNetworkAccess() {
+        let reply = CommandOutput(status: 0, text: "failed to connect to '192.168.8.20:5555': Operation not permitted")
+        XCTAssertThrowsError(try reply.connected()) { error in
+            XCTAssertTrue(error.localizedDescription.contains("本地网络"))
+            XCTAssertTrue(error.localizedDescription.contains("Operation not permitted"))
+        }
+    }
+
+    @MainActor
+    func testRefreshRepairsOnlyTheOfflineWirelessTransport() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = rig.model()
+        model.host = "192.168.8.20"
+        await model.wirelessAction()
+        try rig.write("", to: "offline")
+        await model.scan(manual: true)
+        XCTAssertEqual(model.selectedID, "192.168.8.20:5555")
+        XCTAssertEqual(model.selected?.ready, true)
+        let calls = try rig.trace().components(separatedBy: .newlines)
+        XCTAssertTrue(calls.contains("disconnect 192.168.8.20:5555"))
+        XCTAssertFalse(calls.contains("disconnect"))
+        XCTAssertFalse(calls.contains("kill-server"))
+        XCTAssertFalse(calls.contains("reconnect offline"))
     }
 
     @MainActor
@@ -263,6 +462,9 @@ private struct TestRig {
         try? FileManager.default.removeItem(at: folder)
     }
     func trace() throws -> String { try String(contentsOf: folder.appendingPathComponent("trace")) }
+    func write(_ value: String, to name: String) throws {
+        try Data(value.utf8).write(to: folder.appendingPathComponent(name))
+    }
 
     static let adbScript = #"""
     #!/bin/sh
@@ -274,17 +476,27 @@ private struct TestRig {
         echo "List of devices attached"
         if [ -f unauthorized ]; then echo "USB-012 unauthorized transport_id:2"; exit 0; fi
         echo "USB-012 device usb:12 model:Test_Device transport_id:2"
-        if [ -f address ]; then echo "$(cat address) device model:Test_Device transport_id:3"; fi ;;
+        if [ -f address ]; then
+            state=device
+            if [ -f offline ]; then state=offline; fi
+            echo "$(cat address) $state model:Test_Device transport_id:3"
+        fi ;;
+      mdns)
+        echo "List of discovered mdns services"
+        if [ -f mdns ]; then cat mdns; fi ;;
       pair)
         read -r code
-        if [ "$code" = "002350" ]; then echo "Successfully paired to $2"; else echo "Failed to pair"; fi ;;
+        if [ "$code" != "002350" ]; then echo "Failed to pair"; exit 0; fi
+        if [ -f pair-guid ]; then echo "Successfully paired to $2 [guid=$(cat pair-guid)]"; else echo "Successfully paired to $2"; fi ;;
       connect)
+        if [ -f reject-address ] && [ "$2" = "$(cat reject-address)" ]; then echo "failed to connect to $2: Connection refused"; exit 0; fi
+        if [ -f offline ] && [ -f address ] && [ "$2" = "$(cat address)" ]; then echo "already connected to $2"; exit 0; fi
         if [ "$2" = "192.168.8.20:123" ]; then echo "failed to connect to $2"; exit 0; fi
-        echo "$2" > address
+        if [ -f auto-alias ]; then cat auto-alias > address; else echo "$2" > address; fi
         echo "connected to $2" ;;
       disconnect)
         if [ "$(cat address)" != "$2" ]; then exit 1; fi
-        rm address
+        rm -f address offline
         echo "disconnected $2" ;;
       -s)
         case "$3" in
@@ -292,9 +504,16 @@ private struct TestRig {
             case "$4" in
               ip) echo "3: wlan0 inet 192.168.8.20/24 scope global wlan0" ;;
               getprop)
-                if [ "$5" = "ro.product.model" ]; then echo "Test Device"; else echo "14"; fi ;;
+                case "$5" in
+                  ro.product.model) echo "Test Device" ;;
+                  ro.build.version.release) echo "14" ;;
+                  ro.serialno) if [ -f serial ]; then cat serial; else echo "USB-012"; fi ;;
+                esac ;;
             esac ;;
-          get-state) echo device ;;
+          get-state)
+            if [ -f auto-alias ] && [ "$2" != "$(cat auto-alias)" ]; then echo "error: device '$2' not found"; exit 1; fi
+            if [ -f offline ] && [ -f address ] && [ "$2" = "$(cat address)" ]; then echo "error: device offline"; exit 1; fi
+            echo device ;;
           tcpip) echo "restarting in TCP mode port: $4" ;;
         esac ;;
       *) exit 19 ;;
@@ -325,6 +544,13 @@ private struct TestRig {
     }
     trap finish INT TERM
     printf '\033[22;2t\033]0;scrcpy\007INFO: Texture: 1080x2400\n'
-    while true; do sleep 0.1; done
+    while true; do
+        if [ -f "$(dirname "$0")/drop-during-mirror" ]; then
+            rm -f "$(dirname "$0")/address"
+            echo "WARN: Device disconnected"
+            exit 2
+        fi
+        sleep 0.1
+    done
     """#
 }

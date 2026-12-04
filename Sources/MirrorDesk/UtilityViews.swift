@@ -30,7 +30,7 @@ struct WirelessView: View {
                                 SecureField("6 位数字", text: $model.pairCode).textFieldStyle(.roundedBorder).frame(maxWidth: 230)
                             }
                         } else {
-                            field("连接端口", placeholder: "无线调试主页上的端口", text: $model.connectPort)
+                            field("连接端口", placeholder: "留空自动查找", text: $model.connectPort)
                         }
                     }
                     HStack(spacing: 10) {
@@ -89,7 +89,7 @@ struct WirelessView: View {
     }
     private var instructions: String {
         switch model.wifiMethod {
-        case .direct: return "让手机和 Mac 加入同一个 Wi-Fi。填写手机「无线调试」主页的 IP 和连接端口。首次使用可先选「配对码」。"
+        case .direct: return "填写手机「无线调试」主页的 IP。端口留空时会在同一 Wi-Fi 查找这台手机的连接端口，也可直接填写主页显示的端口。"
         case .pairing: return "在 Android 11 或以上手机上打开「开发者选项 → 无线调试 → 使用配对码配对设备」。保持弹窗打开，填写其中的 IP、配对端口和配对码。"
         case .usb: return "用数据线连接手机，允许 USB 调试，并让两台设备加入同一个可信 Wi-Fi。看到无线连接成功后就可以拔线。"
         }

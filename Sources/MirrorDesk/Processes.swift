@@ -13,6 +13,12 @@ struct CommandOutput {
     }
 
     func connected() throws {
+        if text.localizedCaseInsensitiveContains("operation not permitted") || text.localizedCaseInsensitiveContains("permission denied") {
+            throw DeskError("当前进程无法访问设备地址。请在 Mac「系统设置 → 隐私与安全性 → 本地网络」检查映台或启动 ADB 的应用权限。\n" + String(text.suffix(600)))
+        }
+        if text.localizedCaseInsensitiveContains("failed to authenticate") {
+            throw DeskError("手机未接受这台 Mac 的调试授权。请解锁手机确认授权，或在「无线调试」中重新配对。")
+        }
         let reply = try checked("无线连接")
         let ok = reply.components(separatedBy: .newlines).contains {
             let line = $0.lowercased()
