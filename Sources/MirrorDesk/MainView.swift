@@ -75,7 +75,7 @@ struct MirrorView: View {
                     SectionTitle(title: "投屏控制")
                     Spacer()
                     Button { Task { await model.scan(manual: true) } } label: { Label("刷新设备", systemImage: "arrow.clockwise") }
-                        .disabled(model.scanning || model.tools.adb == nil).help("刷新设备和安卓版本（⌘R）")
+                        .disabled(model.scanning || model.wifiBusy || model.tools.adb == nil).help("刷新设备和安卓版本（⌘R）")
                 }
                 hero
                 HStack {

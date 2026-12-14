@@ -13,12 +13,17 @@ enum WirelessPath {
     // Probe only the reported endpoint, from the app's own network context.
     // Opening the TCP connection sends no pairing code or ADB commands.
     static func check(_ endpoint: String) async -> Self {
-        guard let parts = WirelessAddress.parts(of: endpoint),
+        guard !Task.isCancelled,
+              let parts = WirelessAddress.parts(of: endpoint),
               let number = UInt16(parts.port), let port = NWEndpoint.Port(rawValue: number) else { return .unavailable }
         let connection = NWConnection(host: NWEndpoint.Host(parts.host), port: port, using: .tcp)
-        return await withCheckedContinuation { continuation in
-            let probe = EndpointProbe(connection: connection, continuation: continuation)
-            probe.start()
+        let probe = EndpointProbe(connection: connection)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                probe.start(continuation: continuation)
+            }
+        } onCancel: {
+            probe.cancel()
         }
     }
 }
@@ -26,33 +31,53 @@ enum WirelessPath {
 private final class EndpointProbe: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.mirrordesk.android.wireless-path")
     private let connection: NWConnection
-    // State updates and the deadline both finish on the connection's serial queue.
+    // State updates, cancellation, and the deadline all finish on the connection's serial queue.
     private var continuation: CheckedContinuation<WirelessPath, Never>?
+    private var timeout: DispatchWorkItem?
+    private var cancelled = false
 
-    init(connection: NWConnection, continuation: CheckedContinuation<WirelessPath, Never>) {
+    init(connection: NWConnection) {
         self.connection = connection
-        self.continuation = continuation
     }
 
-    func start() {
-        connection.stateUpdateHandler = { [self] state in
-            switch state {
-            case .ready: finish(.reachable)
-            case .waiting(let error), .failed(let error):
-                if connection.currentPath?.unsatisfiedReason == .localNetworkDenied { finish(.localNetworkDenied) }
-                else if case .posix(.ECONNREFUSED) = error { finish(.refused) }
-                else if case .posix(let code) = error, code == .EPERM || code == .EACCES { finish(.accessRestricted) }
-                else if case .failed = state { finish(.unavailable) }
-            default: break
+    func start(continuation: CheckedContinuation<WirelessPath, Never>) {
+        queue.async { [self] in
+            if cancelled {
+                continuation.resume(returning: .unavailable)
+                return
             }
+            self.continuation = continuation
+            connection.stateUpdateHandler = { [self] state in
+                switch state {
+                case .ready: finish(.reachable)
+                case .waiting(let error), .failed(let error):
+                    if connection.currentPath?.unsatisfiedReason == .localNetworkDenied { finish(.localNetworkDenied) }
+                    else if case .posix(.ECONNREFUSED) = error { finish(.refused) }
+                    else if case .posix(let code) = error, code == .EPERM || code == .EACCES { finish(.accessRestricted) }
+                    else if case .failed = state { finish(.unavailable) }
+                default: break
+                }
+            }
+            let deadline = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                finish(connection.currentPath?.unsatisfiedReason == .localNetworkDenied ? .localNetworkDenied : .unavailable)
+            }
+            timeout = deadline
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 5, execute: deadline)
         }
-        connection.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + 5) { [self] in
-            finish(connection.currentPath?.unsatisfiedReason == .localNetworkDenied ? .localNetworkDenied : .unavailable)
+    }
+
+    func cancel() {
+        queue.async { [self] in
+            cancelled = true
+            finish(.unavailable)
         }
     }
 
     private func finish(_ result: WirelessPath) {
+        timeout?.cancel()
+        timeout = nil
         guard let continuation else { return }
         self.continuation = nil
         connection.stateUpdateHandler = nil

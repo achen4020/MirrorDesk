@@ -6,7 +6,7 @@ struct Toolchain: Equatable {
     let scrcpy: URL?
     var ready: Bool { adb != nil && scrcpy != nil }
 
-    static func detect(customFolder: String = "") -> Toolchain {
+    static func detect(customFolder: String = "", preferManagedADB: Bool = false) -> Toolchain {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let env = ProcessInfo.processInfo.environment
@@ -15,14 +15,21 @@ struct Toolchain: Equatable {
         let bundled = Bundle.main.resourceURL.map { [$0.appendingPathComponent("Tools")] } ?? []
         let brew = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map { URL(fileURLWithPath: $0) }
         let path = (env["PATH"] ?? "").split(separator: ":").filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: String($0)) }
-        let sdks = [env["ANDROID_HOME"], env["ANDROID_SDK_ROOT"]].compactMap { $0 }.map { URL(fileURLWithPath: $0) }
+        let sdks = [env["ANDROID_HOME"], env["ANDROID_SDK_ROOT"]]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .map { URL(fileURLWithPath: $0) }
             + [home.appendingPathComponent("Library/Android/sdk"), home.appendingPathComponent("android/sdk")]
         func find(_ name: String, in roots: [URL]) -> URL? {
             roots.map { $0.appendingPathComponent(name) }.first {
                 fm.isExecutableFile(atPath: $0.path) && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true
             }
         }
-        let adb = find("adb", in: local + sdks.map { $0.appendingPathComponent("platform-tools") } + brew + path + bundled + [managed])
+        let sdkPlatformTools = sdks.map { $0.appendingPathComponent("platform-tools") }
+        let adbRoots = preferManagedADB
+            ? local + bundled + [managed] + sdkPlatformTools + brew + path
+            : local + sdkPlatformTools + brew + path + bundled + [managed]
+        let adb = find("adb", in: adbRoots)
         let scrcpy = find("scrcpy", in: local + bundled + [managed] + brew + path)
         return Toolchain(adb: adb, scrcpy: scrcpy)
     }
@@ -88,8 +95,9 @@ enum EngineInstall {
     static var stem: String { "scrcpy-macos-\(archName)-v\(version)" }
     static var source: URL { URL(string: "https://github.com/Genymobile/scrcpy/releases/download/v\(version)/\(stem).tar.gz")! }
     static var directory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("MirrorDesk/Engines/" + stem, isDirectory: true)
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return support.appendingPathComponent("MirrorDesk/Engines/" + stem, isDirectory: true)
     }
 
     static func install(archive: URL? = nil, progress: @escaping @MainActor (String) -> Void) async throws {
@@ -119,8 +127,7 @@ enum EngineInstall {
         await progress("正在校验 SHA-256…")
         let snapshot = temp.appendingPathComponent("release.tar.gz")
         try fm.copyItem(at: archive, to: snapshot)
-        let data = try Data(contentsOf: snapshot, options: .mappedIfSafe)
-        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let actual = try sha256(of: snapshot)
         guard actual == expectedSHA else { throw DeskError("校验不匹配。请选择官方的 \(stem).tar.gz。") }
         await progress("正在展开并检查工具…")
         _ = try await Command.run(URL(fileURLWithPath: "/usr/bin/tar"), ["-xzf", snapshot.path, "-C", temp.path], timeout: 35).checked("解压")
@@ -139,5 +146,15 @@ enum EngineInstall {
         } else {
             try fm.moveItem(at: staged, to: destination)
         }
+    }
+
+    private static func sha256(of file: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 262_144), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

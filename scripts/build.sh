@@ -21,8 +21,18 @@ install -m 644 "$project_dir/Resources/AppIcon.icns" "$contents/Resources/AppIco
 # Use the unique local development identity when available.
 sign_identity="${MIRRORDESK_SIGN_IDENTITY:-}"
 if [[ -z "$sign_identity" ]]; then
-    sign_identity=$(/usr/bin/security find-identity -v -p codesigning | awk '/"Apple Development:/ { key=$2; count++ } END { if (count == 1) print key; else print "-" }')
+    dev_identities=$(/usr/bin/security find-identity -v -p codesigning | awk '/"Apple Development:/ { print $2 }')
+    dev_count=$(printf '%s\n' "$dev_identities" | sed '/^$/d' | wc -l | tr -d ' ')
+    if [[ "$dev_count" -eq 1 ]]; then
+        sign_identity="$dev_identities"
+    else
+        sign_identity="-"
+        if [[ "$dev_count" -gt 1 ]]; then
+            echo "Warning: found $dev_count Apple Development identities; falling back to ad-hoc signing (-). Set MIRRORDESK_SIGN_IDENTITY to keep macOS local network permission stable across builds." >&2
+        fi
+    fi
 fi
+echo "Signing with identity: $sign_identity" >&2
 /usr/bin/codesign --force --sign "$sign_identity" --timestamp=none "$app_dir"
 /usr/bin/codesign --verify --strict "$app_dir"
 echo "$app_dir"

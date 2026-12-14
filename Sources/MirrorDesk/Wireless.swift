@@ -76,6 +76,7 @@ extension Toolchain {
     func directTarget(host: String, port: String, previous: SavedWirelessDevice?) async throws -> SavedWirelessDevice {
         let endpoint: String
         let automaticPort = port.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        var matchedPrevious: SavedWirelessDevice?
         if automaticPort {
             let checkedHost = try WirelessAddress.endpoint(host: host, port: "1")
             let services = try await wirelessServices().filter { service in
@@ -83,19 +84,22 @@ extension Toolchain {
                 return (try? WirelessAddress.endpoint(host: parts.host, port: "1")) == checkedHost
             }
             let endpoints = Set(services.map(\.endpoint))
-            guard let one = previous?.service(in: services)?.endpoint ?? (endpoints.count == 1 ? endpoints.first : nil) else {
+            if let existing = previous, let service = existing.service(in: services) {
+                endpoint = service.endpoint
+                var updated = existing
+                updated.endpoint = service.endpoint
+                updated.id = service.endpoint
+                updated.serviceID = service.id
+                matchedPrevious = updated
+            } else if endpoints.count == 1, let one = endpoints.first {
+                endpoint = one
+            } else {
                 throw DeskError("未能确定这个 IP 的连接端口。请填写手机「无线调试」主页上显示的端口。")
             }
-            endpoint = one
-        } else { endpoint = try WirelessAddress.endpoint(host: host, port: port) }
-        if var previous, let last = previous.endpoint {
-            if last == endpoint { return previous }
-            if automaticPort, WirelessAddress.parts(of: last)?.host == WirelessAddress.parts(of: endpoint)?.host {
-                previous.endpoint = endpoint
-                previous.id = endpoint
-                return previous
-            }
+        } else {
+            endpoint = try WirelessAddress.endpoint(host: host, port: port)
         }
+        if let matchedPrevious { return matchedPrevious }
         guard let target = SavedWirelessDevice(id: endpoint) else { throw DeskError("无法读取手机的无线地址。") }
         return target
     }
@@ -141,8 +145,10 @@ extension Toolchain {
             }
             id = device.id
         }
-        let value = try await runADB(["-s", id, "shell", "getprop", "ro.serialno"], timeout: 3).checked("核对设备序列号")
-        let serial: String? = !value.isEmpty && !value.contains(where: \.isWhitespace) && value.lowercased() != "unknown" ? value : nil
+        let rawSerial = try? await runADB(["-s", id, "shell", "getprop", "ro.serialno"], timeout: 3).checked("核对设备序列号")
+        let serial: String? = rawSerial.flatMap { value in
+            !value.isEmpty && !value.contains(where: \.isWhitespace) && value.lowercased() != "unknown" ? value : nil
+        }
         if let expected = saved.serial, serial != expected {
             throw DeskError("无法确认当前连接是上次的设备。请在手机上核对 IP 和连接端口，再手动选择设备。")
         }

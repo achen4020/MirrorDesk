@@ -389,14 +389,14 @@ final class MirrorDeskTests: XCTestCase {
         try rig.write("", to: "deny-connect")
         var checked = [String]()
         let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
-                              probe: { checked.append($0); return .localNetworkDenied })
+                              probe: { checked.append($0); return .localNetworkDenied }, retryBaseSeconds: 1)
         await model.scan()
         XCTAssertEqual(checked, [endpoint])
         XCTAssertEqual(model.networkRemedy, .openSettings)
         XCTAssertFalse(model.wifiMessage.contains("同一 Wi-Fi"))
         XCTAssertTrue(model.wifiMessage.contains("本地网络"))
-        // The normal retry delay after the first failure is five seconds.
-        try await Task.sleep(nanoseconds: 5_100_000_000)
+        // Even past the configured retry delay, permission denial pauses automatic retries.
+        try await Task.sleep(nanoseconds: 1_100_000_000)
         await model.scan()
         XCTAssertEqual(checked, [endpoint])
         try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("deny-connect"))
@@ -547,6 +547,118 @@ final class MirrorDeskTests: XCTestCase {
         await model.wirelessAction()
         XCTAssertTrue(model.wifiError)
         XCTAssertEqual(model.selectedID, "192.168.8.20:5557")
+    }
+
+    func testIPv6PartsRequiresBracketsAndOptionsDecodesPartialJSON() throws {
+        XCTAssertNil(WirelessAddress.parts(of: "2001:db8::1:80"))
+        let parsed = try XCTUnwrap(WirelessAddress.parts(of: "[2001:db8::1]:80"))
+        XCTAssertEqual(parsed.host, "2001:db8::1")
+        XCTAssertEqual(parsed.port, "80")
+
+        let partial = Data(#"{"bitRate":12,"audio":true}"#.utf8)
+        let decoded = try JSONDecoder().decode(MirrorOptions.self, from: partial)
+        XCTAssertEqual(decoded.bitRate, 12)
+        XCTAssertTrue(decoded.audio)
+        XCTAssertEqual(decoded.fps, 30)
+        XCTAssertEqual(decoded.maxSize, 0)
+        XCTAssertFalse(decoded.record)
+    }
+
+    func testCommandRunnerCancelsRunningProcessOnTaskCancellation() async {
+        let start = ContinuousClock.now
+        let task = Task {
+            try await Command.run(URL(fileURLWithPath: "/bin/sleep"), ["20"], timeout: 10)
+        }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            let elapsed = start.duration(to: .now)
+            XCTAssertLessThan(elapsed, .seconds(3))
+        } catch {
+            XCTFail("Expected CancellationError, got: \(error)")
+        }
+    }
+
+    func testMirrorProcessExitsPromptlyWhenGrandchildKeepsPTYOpen() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("mirror-pty-test-" + UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("fake-scrcpy")
+        try """
+        #!/bin/sh
+        echo "INFO: Texture: 1080x2400"
+        /bin/sleep 4 &
+        exit 0
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        let started = ContinuousClock.now
+        let exited = expectation(description: "MirrorProcess exited without hanging on grandchild PTY")
+        var receivedLines = [String]()
+        var exitStatus: Int32 = -1
+        let process = try MirrorProcess(
+            executable: script,
+            arguments: [],
+            environment: ProcessInfo.processInfo.environment,
+            onLine: { receivedLines.append($0) },
+            onExit: { status in
+                exitStatus = status
+                exited.fulfill()
+            }
+        )
+        try process.start()
+        await fulfillment(of: [exited], timeout: 2.0)
+        XCTAssertEqual(exitStatus, 0)
+        XCTAssertTrue(receivedLines.contains("INFO: Texture: 1080x2400"))
+        XCTAssertLessThan(started.duration(to: .now), .seconds(2))
+    }
+
+    @MainActor
+    func testInstallSelectsConnectedDeviceImmediatelyBeforeSwitchingPage() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = DeskModel(
+            defaults: UserDefaults(suiteName: rig.suite)!,
+            fixedTools: rig.tools,
+            engineInstaller: { _, progress in
+                progress("正在展开并检查工具…")
+            }
+        )
+        model.page = .tools
+        await model.install()
+        XCTAssertEqual(model.installProgress, "")
+        XCTAssertEqual(model.page, .mirror)
+        XCTAssertEqual(model.selectedID, "USB-012")
+        XCTAssertEqual(model.androidVersion, "14")
+    }
+
+    @MainActor
+    func testManualDirectConnectOverridesReassignedIPWhileAutoRecoveryProtects() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let first = rig.model()
+        first.host = "192.168.8.20"
+        await first.wirelessAction()
+        XCTAssertEqual(first.savedWireless?.serial, "USB-012")
+
+        try rig.write("OTHER", to: "serial")
+        let relaunched = rig.model()
+        await relaunched.scan()
+        XCTAssertTrue(relaunched.wifiError)
+        XCTAssertNil(relaunched.selectedID)
+        XCTAssertEqual(relaunched.savedWireless?.serial, "USB-012")
+
+        relaunched.wifiMethod = .direct
+        relaunched.host = "192.168.8.20"
+        relaunched.connectPort = "5555"
+        await relaunched.wirelessAction()
+        XCTAssertFalse(relaunched.wifiError, relaunched.wifiMessage)
+        XCTAssertEqual(relaunched.selectedID, "192.168.8.20:5555")
+        XCTAssertEqual(relaunched.savedWireless?.serial, "OTHER")
     }
 }
 

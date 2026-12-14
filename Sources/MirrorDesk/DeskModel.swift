@@ -47,14 +47,17 @@ final class DeskModel: ObservableObject {
     @Published var pairCode = ""
 
     private let defaults: UserDefaults
+    private let fixedTools: Toolchain?
     private let probe: @MainActor (String) async -> WirelessPath
+    private let engineInstaller: @MainActor (URL?, @escaping @MainActor (String) -> Void) async throws -> Void
+    private let retryBaseSeconds: Int
     private var pendingRepair: (denial: ADBAddressDenial, retry: WirelessRetry)?
     private var lastRepairEndpoint: String?
     private var customFolder: String
     private var wantedID: String?
     private var verifiedWireless: AndroidDevice?
     private var nextRecovery = ContinuousClock.now
-    private var retrySeconds = 5
+    private var retrySeconds: Int
     private var connectionRevision = UUID()
     private var manualScanPending = false
     private var detailID: String?
@@ -68,9 +71,15 @@ final class DeskModel: ObservableObject {
     var afterStop: (() -> Void)?
 
     init(defaults: UserDefaults = .standard, fixedTools: Toolchain? = nil,
-         probe: @escaping @MainActor (String) async -> WirelessPath = WirelessPath.check) {
+         probe: @escaping @MainActor (String) async -> WirelessPath = WirelessPath.check,
+         engineInstaller: @escaping @MainActor (URL?, @escaping @MainActor (String) -> Void) async throws -> Void = EngineInstall.install,
+         retryBaseSeconds: Int = 5) {
         self.defaults = defaults
+        self.fixedTools = fixedTools
         self.probe = probe
+        self.engineInstaller = engineInstaller
+        self.retryBaseSeconds = max(1, retryBaseSeconds)
+        self.retrySeconds = max(1, retryBaseSeconds)
         let stored = defaults.data(forKey: "mirrorOptions")
         options = stored.flatMap { try? JSONDecoder().decode(MirrorOptions.self, from: $0) } ?? MirrorOptions()
         let folder = defaults.string(forKey: "toolFolder") ?? ""
@@ -131,6 +140,14 @@ final class DeskModel: ObservableObject {
             } else { result["scrcpy"] = "无法运行"; compatible = false }
         }
         guard tools == inspected else { return }
+        if result["adb"] == "无法运行", fixedTools == nil, customFolder.isEmpty {
+            let fallback = Toolchain.detect(customFolder: "", preferManagedADB: true)
+            if let managedADB = fallback.adb, managedADB != inspected.adb {
+                tools = fallback
+                await inspectTools()
+                return
+            }
+        }
         versions = result
         engineCompatible = compatible
     }
@@ -267,7 +284,7 @@ final class DeskModel: ObservableObject {
         }
         defaults.set(target == nil, forKey: "wirelessRecoveryPaused")
         nextRecovery = .now
-        retrySeconds = 5
+        retrySeconds = retryBaseSeconds
     }
 
     private var currentForm: WirelessRetry {
@@ -333,7 +350,11 @@ final class DeskModel: ObservableObject {
         wifiBusy = true
         wifiMessage = "正在复查 \(repair.denial.endpoint) 和 ADB 设备列表…"
         let path = await probe(repair.denial.endpoint)
-        guard !Task.isCancelled, path == .reachable else {
+        guard !Task.isCancelled else {
+            wifiBusy = false
+            return
+        }
+        guard path == .reachable else {
             showWirelessDiagnosis(path, denial: repair.denial, retry: repair.retry)
             wifiBusy = false
             return
@@ -499,28 +520,32 @@ final class DeskModel: ObservableObject {
         await reloadTools()
     }
 
-    func reloadTools() async {
+    func reloadTools(beforeScan: (() -> Void)? = nil) async {
         guard !active, !wifiBusy else { return }
         clearNetworkRemedy()
         lastRepairEndpoint = nil
-        tools = Toolchain.detect(customFolder: customFolder)
+        tools = customFolder.isEmpty ? (fixedTools ?? Toolchain.detect(customFolder: "")) : Toolchain.detect(customFolder: customFolder)
         detailID = nil
         await inspectTools()
+        beforeScan?()
         await scan(manual: true)
     }
 
     func install(archive: URL? = nil) async {
         guard installProgress.isEmpty, !active, !wifiBusy else { return }
         installProgress = "正在准备…"
-        defer { installProgress = "" }
         do {
-            try await EngineInstall.install(archive: archive) { self.installProgress = $0 }
+            try await engineInstaller(archive) { self.installProgress = $0 }
             customFolder = ""
             defaults.removeObject(forKey: "toolFolder")
-            await reloadTools()
+            installProgress = "正在检测工具…"
+            await reloadTools(beforeScan: { self.installProgress = "" })
             log("官方投屏工具已就绪。", .success)
             page = .mirror
-        } catch { report(DeskError("投屏工具安装未完成。\n" + error.localizedDescription + "\n可以重试，或在「工具设置」中导入官方压缩包。")) }
+        } catch {
+            installProgress = ""
+            report(DeskError("投屏工具安装未完成。\n" + error.localizedDescription + "\n可以重试，或在「工具设置」中导入官方压缩包。"))
+        }
     }
 
     func wirelessAction(disconnect target: AndroidDevice? = nil) async {

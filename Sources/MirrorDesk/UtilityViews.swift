@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct WirelessView: View {
     @ObservedObject var model: DeskModel
@@ -28,15 +29,16 @@ struct WirelessView: View {
                             HStack {
                                 Text("配对码").frame(width: 82, alignment: .leading)
                                 SecureField("6 位数字", text: $model.pairCode).textFieldStyle(.roundedBorder).frame(maxWidth: 230)
+                                    .onSubmit { submitWireless() }
                             }
                         } else {
                             field("连接端口", placeholder: "留空自动查找", text: $model.connectPort)
                         }
                     }
                     HStack(spacing: 10) {
-                        Button(actionTitle) { Task { await model.wirelessAction() } }
+                        Button(actionTitle) { submitWireless() }
                             .buttonStyle(.borderedProminent)
-                            .disabled(model.tools.adb == nil || model.active || model.wifiBusy || (model.wifiMethod == .usb && !(model.selected?.kind == .usb && model.selected?.ready == true)))
+                            .disabled(!canSubmitWireless)
                         if model.tools.adb == nil {
                             Button("设置 ADB") { model.page = .tools }
                         } else if model.active {
@@ -57,7 +59,7 @@ struct WirelessView: View {
                     Subhead(title: "已连接的无线设备")
                     Spacer()
                     Button { Task { await model.scan(manual: true) } } label: { Label("刷新", systemImage: "arrow.clockwise") }
-                        .disabled(model.scanning || model.tools.adb == nil)
+                        .disabled(model.scanning || model.wifiBusy || model.tools.adb == nil)
                 }
                 Panel {
                     let connected = model.devices.filter { $0.kind == .wireless }
@@ -72,7 +74,7 @@ struct WirelessView: View {
                                     Text(device.id + " · " + device.stateName).font(.caption).foregroundStyle(Ink.secondary).textSelection(.enabled)
                                 }
                                 Spacer()
-                                Button("选择设备") { model.select(device.id); model.page = .mirror }.disabled(model.active || !device.ready)
+                                Button("选择设备") { model.select(device.id); model.page = .mirror }.disabled(model.active || model.wifiBusy || !device.ready)
                                 Button("断开") { Task { await model.wirelessAction(disconnect: device) } }.disabled(model.active || model.wifiBusy)
                             }
                         }
@@ -102,11 +104,20 @@ struct WirelessView: View {
         case .usb: return "切换到无线"
         }
     }
+    private var canSubmitWireless: Bool {
+        model.tools.adb != nil && !model.active && !model.wifiBusy
+            && (model.wifiMethod != .usb || (model.selected?.kind == .usb && model.selected?.ready == true))
+    }
+    private func submitWireless() {
+        guard canSubmitWireless else { return }
+        Task { await model.wirelessAction() }
+    }
     private func field(_ title: String, placeholder: String, text: Binding<String>) -> some View {
         HStack {
             Text(title).frame(width: 82, alignment: .leading)
             TextField(placeholder, text: text).accessibilityLabel(title)
                 .textFieldStyle(.roundedBorder).frame(maxWidth: 230)
+                .onSubmit { submitWireless() }
         }
     }
 }
@@ -143,6 +154,7 @@ struct ToolsView: View {
                             picker.prompt = "导入"
                             picker.allowsMultipleSelection = false
                             picker.canChooseDirectories = false
+                            picker.allowedContentTypes = [.gzip, .archive]
                             if picker.runModal() == .OK, let url = picker.url { Task { await model.install(archive: url) } }
                         }
                         Link("官方下载", destination: EngineInstall.source)
@@ -165,7 +177,7 @@ struct ToolsView: View {
             }.padding(24).frame(maxWidth: 950).frame(maxWidth: .infinity)
         }
     }
-    private var locked: Bool { model.active || model.wifiBusy || !model.installProgress.isEmpty }
+    private var locked: Bool { model.active || model.wifiBusy || model.scanning || !model.installProgress.isEmpty }
     private func tool(_ name: String, path: URL?, hint: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: path == nil ? "circle.dashed" : "checkmark.circle")
@@ -203,7 +215,7 @@ struct LogView: View {
                 Button("清空") { model.clearLogs() }.disabled(model.logs.isEmpty)
             }
             HStack {
-                Button("查询设备信息") { Task { await model.scan(manual: true) } }.disabled(model.scanning || model.tools.adb == nil)
+                Button("查询设备信息") { Task { await model.scan(manual: true) } }.disabled(model.scanning || model.wifiBusy || model.tools.adb == nil)
                 Spacer()
                 Toggle("跟随最新", isOn: $model.followLogs).toggleStyle(.checkbox)
             }

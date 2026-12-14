@@ -66,6 +66,23 @@ struct MirrorOptions: Codable, Equatable {
     var seconds = ""
     var folder = ""
 
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bitRate = try container.decodeIfPresent(Int.self, forKey: .bitRate) ?? 50
+        maxSize = try container.decodeIfPresent(Int.self, forKey: .maxSize) ?? 0
+        fps = try container.decodeIfPresent(Int.self, forKey: .fps) ?? 30
+        screenOff = try container.decodeIfPresent(Bool.self, forKey: .screenOff) ?? false
+        onTop = try container.decodeIfPresent(Bool.self, forKey: .onTop) ?? false
+        fullscreen = try container.decodeIfPresent(Bool.self, forKey: .fullscreen) ?? false
+        audio = try container.decodeIfPresent(Bool.self, forKey: .audio) ?? false
+        preferText = try container.decodeIfPresent(Bool.self, forKey: .preferText) ?? false
+        record = try container.decodeIfPresent(Bool.self, forKey: .record) ?? false
+        seconds = try container.decodeIfPresent(String.self, forKey: .seconds) ?? ""
+        folder = try container.decodeIfPresent(String.self, forKey: .folder) ?? ""
+    }
+
     var outputFolder: URL {
         if !folder.isEmpty { return URL(fileURLWithPath: folder, isDirectory: true) }
         let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
@@ -129,8 +146,11 @@ enum WirelessAddress {
         guard let colon = address.lastIndex(of: ":") else { return nil }
         var host = String(address[..<colon])
         let port = String(address[address.index(after: colon)...])
+        if host.contains(":") {
+            guard host.hasPrefix("[") && host.hasSuffix("]") else { return nil }
+            host = String(host.dropFirst().dropLast())
+        }
         guard (try? endpoint(host: host, port: port)) != nil else { return nil }
-        if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
         return (host, port)
     }
 
