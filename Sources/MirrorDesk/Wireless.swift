@@ -37,6 +37,8 @@ struct SavedWirelessDevice: Codable, Equatable {
     var serviceID: String?
     var serial: String?
 
+    var hasIdentity: Bool { serial != nil || serviceID != nil }
+
     init?(id: String) {
         self.id = id
         if let parts = WirelessAddress.parts(of: id) {
@@ -52,13 +54,45 @@ struct SavedWirelessDevice: Codable, Equatable {
         return name == serviceID || serial.map { WirelessService.belongsToSerial(name, serial: $0) } == true
     }
 
-    func service(in services: [WirelessService]) -> WirelessService? {
-        if let exact = services.first(where: { $0.id == serviceID }) { return exact }
-        if let serial {
-            let matching = services.filter { WirelessService.belongsToSerial($0.id, serial: serial) }
-            return matching.first { $0.id.hasSuffix("._adb-tls-connect._tcp") } ?? matching.first
+    // Without a serial, the last IP is only a hint. A saved service name
+    // must still match either the live transport or its current advertisement.
+    func accepts(_ transport: String, advertisements: [WirelessService]) -> Bool {
+        if let name = WirelessService.id(transport) {
+            return matches(transport) || advertisements.contains { $0.id == name }
         }
-        return serviceID == nil ? services.first { $0.endpoint == endpoint } : nil
+        if (serial != nil || serviceID == nil) && matches(transport) { return true }
+        return advertisements.contains { $0.endpoint == transport }
+    }
+
+    func matchingServices(in services: [WirelessService]) -> [WirelessService] {
+        services.filter { service in
+            if service.id == serviceID { return true }
+            if let serial { return WirelessService.belongsToSerial(service.id, serial: serial) }
+            return serviceID == nil && service.endpoint == endpoint
+        }
+    }
+
+    func preferredService(in matching: [WirelessService]) -> WirelessService? {
+        matching.first { $0.id == serviceID }
+            ?? matching.first { $0.id.hasSuffix("._adb-tls-connect._tcp") }
+            ?? matching.first
+    }
+}
+
+enum WirelessLookupError: LocalizedError {
+    case missingService
+    case unverified
+    case notOnline
+
+    var errorDescription: String? {
+        switch self {
+        case .missingService:
+            return "找不到上次设备的无线调试服务。请查看设备当前的 IP 和连接端口。"
+        case .unverified:
+            return "无法确认当前连接是上次的设备。请核对 IP 和连接端口，再手动选择设备。"
+        case .notOnline:
+            return "设备尚未出现在 ADB 在线列表中。"
+        }
     }
 }
 
@@ -84,7 +118,7 @@ extension Toolchain {
                 return (try? WirelessAddress.endpoint(host: parts.host, port: "1")) == checkedHost
             }
             let endpoints = Set(services.map(\.endpoint))
-            if let existing = previous, let service = existing.service(in: services) {
+            if let existing = previous, let service = existing.preferredService(in: existing.matchingServices(in: services)) {
                 endpoint = service.endpoint
                 var updated = existing
                 updated.endpoint = service.endpoint
@@ -104,60 +138,83 @@ extension Toolchain {
         return target
     }
 
-    func resolveWireless(_ saved: SavedWirelessDevice, among devices: [AndroidDevice]) async throws -> (SavedWirelessDevice, [AndroidDevice]) {
+    private func wirelessSerial(for id: String) async throws -> String? {
+        let raw = try await runADB(["-s", id, "shell", "getprop", "ro.serialno"], timeout: 3).checked("核对设备序列号")
+        guard !raw.isEmpty, !raw.contains(where: \.isWhitespace), raw.lowercased() != "unknown" else { return nil }
+        return raw
+    }
+
+    func resolveWireless(_ saved: SavedWirelessDevice, among devices: [AndroidDevice],
+                         allowConnect: Bool = true) async throws -> (SavedWirelessDevice, [AndroidDevice]) {
         let services = (try? await wirelessServices()) ?? []
-        let service = saved.service(in: services)
-        // With only a service identity, a cached IP cannot identify a phone after DHCP reassignment.
-        let useCachedAddress = saved.serial != nil || saved.serviceID == nil
-        let address = service?.endpoint ?? (useCachedAddress ? saved.endpoint : nil)
-        func matches(_ device: AndroidDevice) -> Bool {
-            guard device.kind == .wireless else { return false }
-            if let service {
-                return device.id == service.endpoint || WirelessService.id(device.id) == service.id
+        try Task.checkCancellation()
+        let matching = saved.matchingServices(in: services)
+        let service = saved.preferredService(in: matching)
+        let address = service?.endpoint ?? (saved.serial != nil || saved.serviceID == nil ? saved.endpoint : nil)
+
+        func isDestination(_ device: AndroidDevice) -> Bool {
+            if device.id == address { return true }
+            guard let service else { return false }
+            return WirelessService.id(device.id) == service.id
+        }
+
+        func online(in list: [AndroidDevice]) async throws -> SavedWirelessDevice? {
+            var ready = list.filter { $0.kind == .wireless && $0.ready && saved.accepts($0.id, advertisements: matching) }
+            if let preferred = ready.firstIndex(where: { $0.id == saved.id }) {
+                ready.swapAt(0, preferred)
             }
-            return useCachedAddress ? saved.matches(device.id) : WirelessService.id(device.id) == saved.serviceID
-        }
-        func online(in list: [AndroidDevice]) -> AndroidDevice? {
-            let ready = list.filter { $0.ready && matches($0) }
-            return ready.first { $0.id == saved.id } ?? ready.first
-        }
-        var current = devices
-        let id: String
-        if let device = online(in: current) {
-            id = device.id
-        } else {
-            let candidates = current.filter(matches)
-            if candidates.contains(where: { ["unauthorized", "authorizing"].contains($0.state) }) {
-                throw DeskError("手机正在等待授权。请解锁手机并允许这台 Mac 调试。")
+            var rejected: Error?
+            for device in ready {
+                let serial: String?
+                do { serial = try await wirelessSerial(for: device.id) }
+                catch {
+                    try Task.checkCancellation()
+                    rejected = error
+                    continue
+                }
+                if let expected = saved.serial, serial != expected {
+                    rejected = WirelessLookupError.unverified
+                    continue
+                }
+                // Record the address of the verified transport, even when mDNS
+                // advertises a different, currently unusable port for this phone.
+                guard var result = SavedWirelessDevice(id: device.id) else { continue }
+                if let name = result.serviceID {
+                    result.endpoint = matching.first { $0.id == name }?.endpoint
+                    if result.endpoint == nil, rejected == nil { result.endpoint = saved.endpoint }
+                } else {
+                    result.serviceID = matching.first { $0.endpoint == device.id }?.id ?? saved.serviceID
+                }
+                result.serial = serial
+                return result
             }
-            guard let address else {
-                throw DeskError("找不到上次设备的无线调试服务。请查看手机当前的 IP 和连接端口。")
+            // A reused IP must not hide a matching alias or a newly advertised
+            // address. Never issue another connect to a rejected live endpoint.
+            if let rejected, service == nil || ready.contains(where: isDestination) {
+                throw rejected
             }
-            var connectError: Error?
-            do { try await connect(to: address, offlineID: candidates.first(where: { $0.state == "offline" })?.id) }
-            catch { connectError = error }
-            try Task.checkCancellation()
-            // ADB's own discovery can win this race and expose the phone by service name.
-            do { current = try await listedDevices() }
-            catch { throw connectError ?? error }
-            guard let device = online(in: current) else {
-                throw connectError ?? DeskError("设备尚未出现在 ADB 在线列表中。")
-            }
-            id = device.id
+            return nil
         }
-        let rawSerial = try? await runADB(["-s", id, "shell", "getprop", "ro.serialno"], timeout: 3).checked("核对设备序列号")
-        let serial: String? = rawSerial.flatMap { value in
-            !value.isEmpty && !value.contains(where: \.isWhitespace) && value.lowercased() != "unknown" ? value : nil
+
+        if let live = try await online(in: devices) { return (live, devices) }
+        guard allowConnect else { throw WirelessLookupError.notOnline }
+        guard let address else { throw WirelessLookupError.missingService }
+        let candidates = devices.filter { $0.kind == .wireless && isDestination($0) }
+        if candidates.contains(where: { ["unauthorized", "authorizing"].contains($0.state) }) {
+            throw DeskError("手机正在等待授权。请解锁手机并允许这台 Mac 调试。")
         }
-        if let expected = saved.serial, serial != expected {
-            throw DeskError("无法确认当前连接是上次的设备。请在手机上核对 IP 和连接端口，再手动选择设备。")
+        var connectError: Error?
+        do { try await connect(to: address, offlineID: candidates.first(where: { $0.state == "offline" })?.id) }
+        catch { connectError = error }
+        try Task.checkCancellation()
+        // ADB's own discovery can win this race and expose the phone by service name.
+        let current: [AndroidDevice]
+        do { current = try await listedDevices() }
+        catch { throw connectError ?? error }
+        guard let live = try await online(in: current) else {
+            throw connectError ?? WirelessLookupError.notOnline
         }
-        var result = saved
-        result.id = id
-        result.endpoint = address ?? saved.endpoint
-        result.serviceID = service?.id ?? WirelessService.id(id) ?? saved.serviceID
-        result.serial = serial ?? saved.serial
-        return (result, current)
+        return (live, current)
     }
 
     func connect(to endpoint: String, offlineID: String? = nil) async throws {

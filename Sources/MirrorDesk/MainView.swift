@@ -183,12 +183,13 @@ struct MirrorView: View {
                     Button {
                         if model.active { model.stopMirror() }
                         else if !model.engineReady { model.page = .tools }
+                        else if model.needsWirelessConfirmation { model.page = .wireless }
                         else if offersReconnect { Task { await model.scan(manual: true) } }
                         else { model.startMirror() }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: model.active ? "stop.fill" : offersReconnect ? "arrow.clockwise" : model.engineReady ? "play.fill" : "arrow.down.circle")
-                            Text(model.active ? "停止投屏" : offersReconnect ? "重新连接" : model.engineReady ? "开始投屏" : "设置投屏工具")
+                            Text(primaryTitle)
                         }
                         .font(.system(size: 12, weight: .semibold)).padding(.horizontal, 13).padding(.vertical, 7)
                         .foregroundStyle(Color(red: 0.07, green: 0.22, blue: 0.16))
@@ -221,6 +222,13 @@ struct MirrorView: View {
         if model.active { return model.phase == .stopping }
         if offersReconnect { return model.scanning || model.wifiBusy || !model.installProgress.isEmpty }
         return model.wifiBusy || !model.installProgress.isEmpty || (model.engineReady && model.selected?.ready != true)
+    }
+
+    private var primaryTitle: String {
+        if model.active { return "停止投屏" }
+        if !model.engineReady { return "设置投屏工具" }
+        if model.needsWirelessConfirmation { return "确认设备" }
+        return offersReconnect ? "重新连接" : "开始投屏"
     }
 
     private var offersReconnect: Bool {

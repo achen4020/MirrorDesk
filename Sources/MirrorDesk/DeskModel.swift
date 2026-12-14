@@ -56,6 +56,7 @@ final class DeskModel: ObservableObject {
     private var customFolder: String
     private var wantedID: String?
     private var verifiedWireless: AndroidDevice?
+    private var awaitingPairedService = false
     private var nextRecovery = ContinuousClock.now
     private var retrySeconds: Int
     private var connectionRevision = UUID()
@@ -85,11 +86,13 @@ final class DeskModel: ObservableObject {
         let folder = defaults.string(forKey: "toolFolder") ?? ""
         customFolder = folder
         tools = fixedTools ?? Toolchain.detect(customFolder: folder)
-        wantedID = defaults.string(forKey: "selectedID")
+        let storedID = defaults.string(forKey: "selectedID")
+        wantedID = storedID
         savedWireless = defaults.data(forKey: "wirelessDevice").flatMap { try? JSONDecoder().decode(SavedWirelessDevice.self, from: $0) }
-            ?? wantedID.flatMap { SavedWirelessDevice(id: $0) }
-        host = defaults.string(forKey: "wirelessHost") ?? ""
-        connectPort = defaults.string(forKey: "wirelessPort") ?? "5555"
+            ?? storedID.flatMap { SavedWirelessDevice(id: $0) }
+        let previous = storedID.flatMap(WirelessAddress.parts)
+        host = defaults.string(forKey: "wirelessHost") ?? previous?.host ?? ""
+        connectPort = defaults.string(forKey: "wirelessPort") ?? previous?.port ?? "5555"
         usbPort = defaults.string(forKey: "usbPort") ?? "5555"
     }
 
@@ -97,6 +100,7 @@ final class DeskModel: ObservableObject {
     var active: Bool { phase != .idle }
     var engineReady: Bool { tools.ready && engineCompatible && versions["adb"] != "无法运行" }
     var selectedName: String { deviceModel.isEmpty ? selected?.model ?? "" : deviceModel }
+    var needsWirelessConfirmation: Bool { savedWireless?.hasIdentity == false && verifiedWireless == nil }
 
     func log(_ text: String, _ level: LogLevel = .info) {
         logs.append(LogEntry(level: level, text: text))
@@ -176,16 +180,21 @@ final class DeskModel: ObservableObject {
             scanError = ""
             if changed { devices = found }
             if !active, installProgress.isEmpty {
-                let desired = wantedID.flatMap { id in found.first { $0.id == id } }
-                let device = desired ?? selected ?? found.first(where: \.ready) ?? found.first
-                var target = savedWireless
-                if target == nil, !defaults.bool(forKey: "wirelessRecoveryPaused"), wantedID == nil,
-                   let device, device.ready, device.kind == .wireless { target = SavedWirelessDevice(id: device.id) }
-                if let target {
-                    await restoreIfNeeded(target, found: found, manual: manual)
+                if let target = savedWireless {
+                    await restoreIfNeeded(target, found: found, manual: manual, changed: changed)
                 } else {
-                    if device?.id != selectedID { applySelection(device?.id) }
-                    if desired != nil { wantedID = nil }
+                    // Keep ADB's list available for explicit selection. After a
+                    // disconnect it may immediately re-publish the same phone by alias.
+                    let paused = defaults.bool(forKey: "wirelessRecoveryPaused")
+                    let eligible = found.filter { !paused || $0.kind != .wireless }
+                    let desired = eligible.first { $0.id == wantedID }
+                    let device = desired ?? eligible.first { $0.id == selectedID } ?? eligible.first(where: \.ready) ?? eligible.first
+                    if let device, device.ready, device.kind == .wireless, let target = SavedWirelessDevice(id: device.id) {
+                        await restoreIfNeeded(target, found: found, manual: manual, changed: changed)
+                    } else {
+                        if device?.id != selectedID { applySelection(device?.id) }
+                        if desired != nil { wantedID = nil }
+                    }
                 }
             }
             if manual { detailID = nil }
@@ -210,38 +219,65 @@ final class DeskModel: ObservableObject {
     func select(_ id: String) {
         guard !active, !wifiBusy, let device = devices.first(where: { $0.id == id }) else { return }
         connectionRevision = UUID()
-        if device.kind != .wireless || verifiedWireless != device {
-            storeWireless(device.kind == .wireless ? SavedWirelessDevice(id: id) : nil)
-            verifiedWireless = nil
+        if device.kind == .wireless {
+            guard device.ready, let target = SavedWirelessDevice(id: id) else { return }
+            // Commit a selection only after ADB confirms the live transport.
+            wifiBusy = true
+            Task {
+                defer { wifiBusy = false }
+                do {
+                    try await activateWireless(target, found: tools.listedDevices(), updateForm: true, allowConnect: false)
+                    wifiError = false
+                    wifiMessage = "已连接 " + (selectedID ?? id) + "，可以开始投屏。"
+                    log(wifiMessage, .success)
+                    if let selectedID { await readDetails(selectedID) }
+                } catch {
+                    wifiError = true
+                    wifiMessage = error.localizedDescription
+                    log(wifiMessage, .warning)
+                }
+            }
+            return
         }
+        storeWireless(nil)
+        verifiedWireless = nil
         wantedID = nil
-        applySelection(device.kind == .wireless && verifiedWireless != device ? nil : id)
+        applySelection(id)
         defaults.set(id, forKey: "selectedID")
-        if device.kind == .wireless { Task { await scan(manual: true) } }
-        else if device.ready { Task { await readDetails(id) } }
+        if device.ready { Task { await readDetails(id) } }
     }
 
-    private func restoreIfNeeded(_ target: SavedWirelessDevice, found: [AndroidDevice], manual: Bool) async {
+    private func restoreIfNeeded(_ target: SavedWirelessDevice, found: [AndroidDevice], manual: Bool, changed: Bool) async {
         let current = found.first { $0.id == target.id }
-        if !manual, let current, current.ready, current == verifiedWireless {
+        if !manual || !target.hasIdentity, let current, current.ready, current == verifiedWireless {
             if selectedID != current.id { applySelection(current.id) }
             return
         }
         verifiedWireless = nil
         let offline = current?.ready == false ? current?.id : nil
         if selectedID != offline { applySelection(offline) }
-        if !manual, networkRemedy != nil,
-           !found.contains(where: { $0.ready && target.matches($0.id) }) { return }
-        guard manual || ContinuousClock.now >= nextRecovery else { return }
+        if needsWirelessConfirmation {
+            wifiError = true
+            wifiMessage = "上次只保存了连接地址。请在「无线连接」中核对 IP 和端口，或从设备列表选择当前设备。"
+            return
+        }
+        // Backoff applies to adb connect, not to devices that just came online.
+        let allowConnect = manual || (networkRemedy == nil && ContinuousClock.now >= nextRecovery)
+        guard allowConnect || (changed && found.contains { $0.kind == .wireless && $0.ready }) else { return }
         let previous = wifiMessage
         wifiBusy = true
         wifiMessage = "正在重新连接上次的无线设备…"
         defer { wifiBusy = false }
         do {
-            try await activateWireless(target, found: found, updateForm: false)
+            try await activateWireless(target, found: found, updateForm: false, allowConnect: allowConnect)
             wifiError = false
             wifiMessage = "已连接 " + (selectedID ?? target.id) + "，可以开始投屏。"
             log(wifiMessage, .success)
+        } catch WirelessLookupError.notOnline where !allowConnect {
+            wifiMessage = previous
+        } catch WirelessLookupError.missingService where target.serviceID != nil && target.endpoint == nil && target.serial == nil {
+            wifiError = false
+            wifiMessage = awaitingPairedService ? Self.pairingSuccess : "正在等待设备广播无线调试端口，也可以在「无线连接」中填写当前地址。"
         } catch {
             guard !Task.isCancelled else { return }
             nextRecovery = .now.advanced(by: .seconds(retrySeconds))
@@ -251,9 +287,17 @@ final class DeskModel: ObservableObject {
         }
     }
 
-    private func activateWireless(_ target: SavedWirelessDevice, found: [AndroidDevice], updateForm: Bool) async throws {
-        let (resolved, current) = try await tools.resolveWireless(target, among: found)
+    private func activateWireless(_ target: SavedWirelessDevice, found: [AndroidDevice], updateForm: Bool,
+                                  allowConnect: Bool = true) async throws {
+        let (verified, current) = try await tools.resolveWireless(target, among: found, allowConnect: allowConnect)
         try Task.checkCancellation()
+        var resolved = verified
+        if let previous = savedWireless, previous.matches(resolved.id) {
+            if previous.serial != nil && resolved.serial == nil { throw WirelessLookupError.unverified }
+            if previous.serial == resolved.serial, resolved.serviceID == nil {
+                resolved.serviceID = previous.serviceID
+            }
+        }
         guard let online = current.first(where: { $0.id == resolved.id && $0.ready }) else {
             throw DeskError("设备尚未出现在 ADB 在线列表中。")
         }
@@ -273,6 +317,7 @@ final class DeskModel: ObservableObject {
 
     private func storeWireless(_ target: SavedWirelessDevice?) {
         clearNetworkRemedy()
+        awaitingPairedService = false
         lastRepairEndpoint = nil
         savedWireless = target
         if let target, let data = try? JSONEncoder().encode(target) {
@@ -406,6 +451,40 @@ final class DeskModel: ObservableObject {
         guard !active, !wifiBusy, installProgress.isEmpty else { return }
         guard engineReady, let executable = tools.scrcpy else { page = .tools; return }
         guard let selected, selected.ready else { return }
+        guard selected.kind == .wireless else {
+            startSession(executable, device: selected)
+            return
+        }
+        guard let target = savedWireless, selected == verifiedWireless else {
+            report(WirelessLookupError.unverified)
+            return
+        }
+        // The daemon may have restarted and reused a transport ID between polls.
+        // Check only the user's selected transport before scrcpy sends input or video.
+        connectionRevision = UUID()
+        wifiBusy = true
+        Task {
+            defer { wifiBusy = false }
+            do {
+                let current = try await tools.listedDevices()
+                guard current.contains(selected) else { throw WirelessLookupError.notOnline }
+                if target.hasIdentity {
+                    _ = try await tools.resolveWireless(target, among: [selected], allowConnect: false)
+                }
+                try Task.checkCancellation()
+                startSession(executable, device: selected)
+            } catch {
+                verifiedWireless = nil
+                applySelection(nil)
+                wifiError = true
+                wifiMessage = error.localizedDescription
+                nextRecovery = .now
+                report(error)
+            }
+        }
+    }
+
+    private func startSession(_ executable: URL, device selected: AndroidDevice) {
         do {
             let recording = options.nextRecording()
             let args = try options.arguments(for: selected, recording: recording)
@@ -416,9 +495,6 @@ final class DeskModel: ObservableObject {
                 }
             }
             try launch(executable, arguments: args)
-            if selected.kind == .wireless, savedWireless == nil, let target = SavedWirelessDevice(id: selected.id) {
-                storeWireless(target)
-            }
             startupFallback = selected.kind == .wireless ? args + ["--force-adb-forward"] : nil
             phase = .starting
             activeName = selectedName
@@ -548,6 +624,8 @@ final class DeskModel: ObservableObject {
         }
     }
 
+    private static let pairingSuccess = "配对成功。正在等待设备广播连接端口，也可以填写「无线调试」主页上的连接端口。"
+
     func wirelessAction(disconnect target: AndroidDevice? = nil) async {
         guard !wifiBusy, !active, installProgress.isEmpty, tools.adb != nil else { return }
         connectionRevision = UUID()
@@ -579,13 +657,15 @@ final class DeskModel: ObservableObject {
                     let paired = try await tools.pair(at: endpoint, code: pairCode)
                     pairCode = ""
                     storeWireless(paired)
+                    awaitingPairedService = paired != nil
                     wantedID = nil
                     verifiedWireless = nil
+                    applySelection(nil)
                     defaults.set(host, forKey: "wirelessHost")
                     defaults.set("", forKey: "wirelessPort")
                     wifiMethod = .direct
                     connectPort = ""
-                    wifiMessage = "配对成功。若设备尚未自动出现，请填写手机「无线调试」主页上的连接端口。"
+                    wifiMessage = Self.pairingSuccess
                 case .usb:
                     guard let device = selected else { throw DeskError("请先连接并选择一台已授权的 USB 设备。") }
                     let endpoint = try await tools.switchToWiFi(device, port: usbPort) { self.wifiMessage = $0 }

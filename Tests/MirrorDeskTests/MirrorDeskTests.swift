@@ -385,7 +385,14 @@ final class MirrorDeskTests: XCTestCase {
         let rig = try TestRig()
         defer { rig.clean() }
         let endpoint = "192.0.2.59:41517"
-        UserDefaults(suiteName: rig.suite)!.set(endpoint, forKey: "selectedID")
+        // Permission recovery requires an identified device. An address-only
+        // preference must wait for confirmation before attempting any network I/O.
+        let first = rig.model()
+        first.host = "192.0.2.59"
+        first.connectPort = "41517"
+        await first.wirelessAction()
+        XCTAssertEqual(first.savedWireless?.serial, "USB-012")
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("address"))
         try rig.write("", to: "deny-connect")
         var checked = [String]()
         let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
@@ -698,6 +705,7 @@ private struct TestRig {
         if [ -f unauthorized ]; then echo "USB-012 unauthorized transport_id:2"; exit 0; fi
         if [ ! -f no-usb ]; then echo "USB-012 device usb:12 model:Test_Device transport_id:2"; fi
         if [ -f other-transport ]; then echo "EXTERNAL future-state"; fi
+        if [ -f online-alias ]; then echo "$(cat online-alias) device model:Test_Device transport_id:14"; fi
         if [ -f address ]; then
             state=device
             if [ -f offline ]; then state=offline; fi
@@ -732,7 +740,12 @@ private struct TestRig {
                 case "$5" in
                   ro.product.model) echo "Test Device" ;;
                   ro.build.version.release) echo "14" ;;
-                  ro.serialno) if [ -f serial ]; then cat serial; else echo "USB-012"; fi ;;
+                  ro.serialno)
+                    if [ -f serial-read-error ]; then echo "error: device offline" >&2; exit 1; fi
+                    if [ -f online-alias ] && [ "$2" = "$(cat online-alias)" ]; then echo "USB-012"
+                    elif [ -f serial ]; then cat serial
+                    else echo "USB-012"
+                    fi ;;
                 esac ;;
             esac ;;
           get-state)
@@ -778,4 +791,276 @@ private struct TestRig {
         sleep 0.1
     done
     """#
+}
+
+final class WirelessRecoveryTests: XCTestCase {
+    private let ip = "192.0.2.20"
+    private let oldEndpoint = "192.0.2.20:5555"
+    private let newEndpoint = "192.0.2.20:41234"
+    private let guid = "adb-USB-012-kL0x39"
+
+    @MainActor
+    private func linked(_ rig: TestRig) async throws -> DeskModel {
+        try rig.write("", to: "no-usb")
+        let model = rig.model()
+        model.host = ip
+        model.connectPort = "5555"
+        await model.wirelessAction()
+        XCTAssertEqual(model.selectedID, oldEndpoint, model.wifiMessage)
+        return model
+    }
+
+    @MainActor
+    func testLiveVerifiedTCPDeviceSurvivesUnusableAlternateMDNSPort() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = try await linked(rig)
+        XCTAssertEqual(model.savedWireless?.serial, "USB-012")
+        try rig.write("\(guid) _adb-tls-connect._tcp. \(newEndpoint)", to: "mdns")
+        try rig.write(newEndpoint, to: "reject-address")
+        await model.scan(manual: true)
+        XCTAssertTrue(model.devices.contains { $0.id == oldEndpoint && $0.ready })
+        let raw = try await rig.tools.runADB(["-s", oldEndpoint, "shell", "getprop", "ro.serialno"])
+        XCTAssertEqual(raw.text, "USB-012")
+        XCTAssertEqual(model.selectedID, oldEndpoint, "The original authorized transport remains live. \(model.wifiMessage)")
+    }
+
+    @MainActor
+    func testExistingOnlineTransportBypassesConnectBackoff() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = try await linked(rig)
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("address"))
+        try rig.write(oldEndpoint, to: "reject-address")
+        await model.scan()
+        XCTAssertTrue(model.wifiError)
+        try rig.write(oldEndpoint, to: "address")
+        await model.scan()
+        XCTAssertTrue(model.devices.contains { $0.id == oldEndpoint && $0.ready })
+        let selectedAfterAutoScan = model.selectedID
+        await model.scan(manual: true)
+        XCTAssertEqual(model.selectedID, oldEndpoint, "Manual scan should see the same device")
+        XCTAssertEqual(selectedAfterAutoScan, oldEndpoint, "ADB already reported device online; manual refresh immediately succeeds.")
+    }
+
+    @MainActor
+    func testUnknownIdentityMustNotTrustReassignedIPOnRelaunch() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        try rig.write("unknown", to: "serial")
+        let model = try await linked(rig)
+        XCTAssertNil(model.savedWireless?.serial)
+        XCTAssertNil(model.savedWireless?.serviceID)
+        try rig.write("OTHER", to: "serial")
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("address"))
+        let relaunched = rig.model()
+        await relaunched.scan()
+        XCTAssertNil(relaunched.selectedID, "IP alone allowed automatic selection of \(relaunched.savedWireless?.serial ?? "-") after relaunch.")
+    }
+
+    @MainActor
+    func testManualRecheckFailureMustNotEraseVerifiedSerial() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = try await linked(rig)
+        XCTAssertEqual(model.savedWireless?.serial, "USB-012")
+        try rig.write("", to: "serial-read-error")
+        let raw = try await rig.tools.runADB(["-s", oldEndpoint, "shell", "getprop", "ro.serialno"])
+        XCTAssertNotEqual(raw.status, 0)
+        await model.wirelessAction()
+        XCTAssertTrue(model.wifiError)
+        let afterReadFailure = model.savedWireless?.serial
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("serial-read-error"))
+        try rig.write("OTHER", to: "serial")
+        let relaunch = rig.model()
+        await relaunch.scan()
+        XCTAssertEqual(afterReadFailure, "USB-012", model.wifiMessage)
+        XCTAssertNil(relaunch.selectedID)
+    }
+
+    @MainActor
+    func testPairingSuccessStaysVisibleWhileMDNSIsPending() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = rig.model()
+        model.wifiMethod = .pairing
+        model.host = ip
+        model.pairPort = "44551"
+        model.pairCode = "002350"
+        try rig.write(guid, to: "pair-guid")
+        await model.wirelessAction()
+        XCTAssertEqual(model.savedWireless?.serviceID, guid + "._adb-tls-connect._tcp")
+        XCTAssertTrue(model.logs.contains { $0.text.contains("配对成功") })
+        XCTAssertFalse(model.wifiError, "ADB pairing succeeded; service not yet visible. \(model.wifiMessage)")
+        await model.scan()
+        XCTAssertTrue(model.wifiMessage.contains("配对成功"))
+        try rig.write("\(guid) _adb-tls-connect._tcp. \(newEndpoint)", to: "mdns")
+        await model.scan()
+        XCTAssertEqual(model.selectedID, newEndpoint)
+        XCTAssertFalse(model.wifiError)
+    }
+
+    @MainActor
+    func testLiveAliasIsTriedAfterOldEndpointChangesOwner() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = try await linked(rig)
+        XCTAssertEqual(model.savedWireless?.serial, "USB-012")
+        let alias = guid + "._adb-tls-connect._tcp"
+        try rig.write(alias, to: "online-alias")
+        try rig.write("OTHER", to: "serial")
+        let raw = try await rig.tools.runADB(["-s", alias, "shell", "getprop", "ro.serialno"])
+        XCTAssertEqual(raw.text, "USB-012")
+        let restored = rig.model()
+        await restored.scan()
+        XCTAssertTrue(restored.devices.contains { $0.id == alias && $0.ready })
+        XCTAssertEqual(restored.selectedID, alias, "Both transports online. The saved serial matches the service only. \(restored.wifiMessage)")
+    }
+
+    @MainActor
+    func testExplicitDisconnectDoesNotReSelectAliasWithoutVerification() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = try await linked(rig)
+        let device = try XCTUnwrap(model.selected)
+        await model.wirelessAction(disconnect: device)
+        XCTAssertNil(model.savedWireless)
+        XCTAssertNil(model.selectedID)
+        let alias = guid + "._adb-tls-connect._tcp"
+        try rig.write(alias, to: "address")
+        await model.scan()
+        XCTAssertNil(model.selectedID, "Device reappeared in ADB. After disconnect, the app reselected it without verifying its serial. \(model.wifiMessage)")
+        let relaunched = rig.model()
+        await relaunched.scan(manual: true)
+        XCTAssertNil(relaunched.selectedID)
+        XCTAssertTrue(relaunched.devices.contains { $0.id == alias })
+        relaunched.select(alias)
+        for _ in 0..<100 where relaunched.wifiBusy { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(relaunched.selectedID, alias)
+        XCTAssertEqual(relaunched.savedWireless?.serial, "USB-012")
+    }
+
+    @MainActor
+    func testAuthorizedServiceReturnsDuringLostPermission() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        _ = try await linked(rig)
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("address"))
+        try rig.write("", to: "deny-connect")
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools, probe: { _ in .localNetworkDenied })
+        await model.scan()
+        XCTAssertEqual(model.networkRemedy, .openSettings)
+        XCTAssertNil(model.selectedID)
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("deny-connect"))
+        try rig.write("\(guid) _adb-tls-connect._tcp. \(newEndpoint)", to: "mdns")
+        await model.scan(manual: true)
+        XCTAssertEqual(model.selectedID, newEndpoint, model.wifiMessage)
+        XCTAssertNil(model.networkRemedy)
+        XCTAssertFalse(try rig.trace().contains("kill-server"))
+    }
+
+    @MainActor
+    func testLegacyAddressNeedsConfirmationEvenIfAnotherPhoneIsOnline() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: rig.suite))
+        defaults.set(oldEndpoint, forKey: "selectedID")
+        try rig.write("OTHER", to: "serial")
+        try rig.write(oldEndpoint, to: "address")
+        let model = rig.model()
+        await model.scan()
+        await model.scan(manual: true)
+        XCTAssertNil(model.selectedID)
+        XCTAssertTrue(model.needsWirelessConfirmation)
+        XCTAssertEqual(model.host, ip)
+        XCTAssertEqual(model.connectPort, "5555")
+        XCTAssertFalse(try rig.trace().contains("connect "))
+        XCTAssertFalse(try rig.trace().contains("getprop"))
+        await model.wirelessAction()
+        XCTAssertFalse(model.needsWirelessConfirmation)
+        XCTAssertEqual(model.savedWireless?.serial, "OTHER")
+    }
+
+    @MainActor
+    func testManualUnknownSerialDoesNotReplaceKnownIdentity() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = try await linked(rig)
+        try rig.write("unknown", to: "serial")
+        await model.wirelessAction()
+        XCTAssertTrue(model.wifiError)
+        XCTAssertEqual(model.savedWireless?.serial, "USB-012")
+        XCTAssertEqual(rig.model().savedWireless?.serial, "USB-012")
+    }
+
+    @MainActor
+    func testReassignedAddressBetweenScanAndStartCannotLaunchScrcpy() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = try await linked(rig)
+        try rig.write("OTHER", to: "serial")
+        model.startMirror()
+        for _ in 0..<100 where model.wifiBusy { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertNil(model.selectedID)
+        XCTAssertEqual(model.savedWireless?.serial, "USB-012")
+        XCTAssertTrue(model.wifiError)
+        XCTAssertFalse(model.logs.contains { $0.text.contains("正在启动") })
+    }
+
+    @MainActor
+    func testNewlyOnlineAdvertisedAddressIsVerifiedDuringBackoffWithoutConnecting() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = try await linked(rig)
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("address"))
+        try rig.write(oldEndpoint, to: "reject-address")
+        await model.scan()
+        XCTAssertTrue(model.wifiError)
+        try rig.write("\(guid) _adb-tls-connect._tcp. \(newEndpoint)", to: "mdns")
+        try rig.write(newEndpoint, to: "address")
+        await model.scan()
+        XCTAssertEqual(model.selectedID, newEndpoint)
+        XCTAssertEqual(model.savedWireless?.endpoint, newEndpoint)
+        XCTAssertFalse(try rig.trace().contains("connect " + newEndpoint))
+    }
+
+    @MainActor
+    func testSecondLiveAdvertisementWinsOverStaleFirstAddress() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = try await linked(rig)
+        let stale = "192.0.2.21:46001"
+        try rig.write("""
+        \(guid) _adb-tls-connect._tcp. \(stale)
+        \(guid) _adb-tls-connect._tcp. \(newEndpoint)
+        """, to: "mdns")
+        try rig.write(stale, to: "reject-address")
+        try rig.write(newEndpoint, to: "address")
+        await model.scan(manual: true)
+        XCTAssertEqual(model.selectedID, newEndpoint)
+        XCTAssertEqual(model.savedWireless?.endpoint, newEndpoint)
+        XCTAssertFalse(try rig.trace().contains("connect " + stale))
+    }
+
+    @MainActor
+    func testPendingPairSurvivesRelaunchWithoutUsingPairingPort() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = rig.model()
+        model.wifiMethod = .pairing
+        model.host = ip
+        model.pairPort = "44551"
+        model.pairCode = "002350"
+        try rig.write(guid, to: "pair-guid")
+        await model.wirelessAction()
+        let restored = rig.model()
+        await restored.scan()
+        XCTAssertFalse(restored.wifiError)
+        XCTAssertNil(restored.selectedID)
+        XCTAssertFalse(try rig.trace().contains("connect " + ip + ":44551"))
+        try rig.write("\(guid) _adb-tls-connect._tcp. \(newEndpoint)", to: "mdns")
+        await restored.scan()
+        XCTAssertEqual(restored.selectedID, newEndpoint)
+    }
 }

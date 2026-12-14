@@ -162,6 +162,7 @@ struct DeviceMenu: View {
                     if device.id == model.selectedID { Label(name, systemImage: "checkmark") }
                     else { Text(name) }
                 }
+                .disabled(device.kind == .wireless && !device.ready)
             }
         } label: { Text(title) }
         .fixedSize().disabled(model.devices.isEmpty || model.active || model.wifiBusy)
