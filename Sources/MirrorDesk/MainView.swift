@@ -147,12 +147,12 @@ struct MirrorView: View {
         if model.tools.adb == nil { return "准备连接 Android" }
         if !model.scanError.isEmpty { return "设备服务不可用" }
         if !model.engineReady { return "准备连接 Android" }
-        if model.savedWireless != nil { return model.wifiBusy ? "正在重新连接无线设备" : "等待上次的无线设备" }
+        if model.hasWirelessTarget { return model.wifiBusy ? "正在重新连接无线设备" : "等待无线设备连接" }
         return "等待设备连接"
     }
 
     private var heroDetail: String {
-        if model.savedWireless != nil, model.selected?.ready != true, model.scanError.isEmpty,
+        if model.hasWirelessTarget, model.selected?.ready != true, model.scanError.isEmpty,
            !model.wifiMessage.isEmpty { return model.wifiMessage }
         if let device = model.selected {
             if !device.ready {
@@ -183,8 +183,7 @@ struct MirrorView: View {
                     Button {
                         if model.active { model.stopMirror() }
                         else if !model.engineReady { model.page = .tools }
-                        else if model.needsWirelessConfirmation { model.page = .wireless }
-                        else if offersReconnect { Task { await model.scan(manual: true) } }
+                        else if offersReconnect { Task { await model.reconnectWireless() } }
                         else { model.startMirror() }
                     } label: {
                         HStack(spacing: 6) {
@@ -227,12 +226,12 @@ struct MirrorView: View {
     private var primaryTitle: String {
         if model.active { return "停止投屏" }
         if !model.engineReady { return "设置投屏工具" }
-        if model.needsWirelessConfirmation { return "确认设备" }
+        if offersReconnect && model.needsWirelessConfirmation { return "确认设备" }
         return offersReconnect ? "重新连接" : "开始投屏"
     }
 
     private var offersReconnect: Bool {
-        model.engineReady && model.savedWireless != nil && model.selected?.ready != true
+        model.engineReady && model.hasWirelessTarget && model.selected?.ready != true
     }
 
     private var recording: some View {

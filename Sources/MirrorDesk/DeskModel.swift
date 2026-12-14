@@ -4,7 +4,7 @@ import SwiftUI
 
 enum DeskPage: String, CaseIterable { case mirror = "投屏控制", wireless = "无线连接", logs = "运行日志", tools = "工具设置" }
 enum WirelessMethod: String, CaseIterable { case direct = "IP 直连", pairing = "配对码", usb = "USB 转无线" }
-enum WirelessRemedy { case openSettings, restartADB }
+enum WirelessRemedy: Equatable { case openSettings, restartADB, pair(host: String) }
 
 private enum WirelessRetry: Equatable {
     case saved
@@ -51,7 +51,8 @@ final class DeskModel: ObservableObject {
     private let probe: @MainActor (String) async -> WirelessPath
     private let engineInstaller: @MainActor (URL?, @escaping @MainActor (String) -> Void) async throws -> Void
     private let retryBaseSeconds: Int
-    private var pendingRepair: (denial: ADBAddressDenial, retry: WirelessRetry)?
+    private var pendingRepair: (failure: ADBAddressFailure, retry: WirelessRetry)?
+    private var pendingForm: WirelessRetry?
     private var lastRepairEndpoint: String?
     private var customFolder: String
     private var wantedID: String?
@@ -100,7 +101,17 @@ final class DeskModel: ObservableObject {
     var active: Bool { phase != .idle }
     var engineReady: Bool { tools.ready && engineCompatible && versions["adb"] != "无法运行" }
     var selectedName: String { deviceModel.isEmpty ? selected?.model ?? "" : deviceModel }
-    var needsWirelessConfirmation: Bool { savedWireless?.hasIdentity == false && verifiedWireless == nil }
+    var hasWirelessTarget: Bool { savedWireless != nil || pendingForm != nil }
+    var needsWirelessConfirmation: Bool {
+        if let pendingForm { return wifiMethod != .direct || pendingForm != currentForm }
+        return savedWireless?.hasIdentity == false && verifiedWireless == nil
+    }
+
+    func reconnectWireless() async {
+        if needsWirelessConfirmation { page = .wireless }
+        else if pendingForm != nil { await wirelessAction() }
+        else { await scan(manual: true) }
+    }
 
     func log(_ text: String, _ level: LogLevel = .info) {
         logs.append(LogEntry(level: level, text: text))
@@ -185,7 +196,7 @@ final class DeskModel: ObservableObject {
                 } else {
                     // Keep ADB's list available for explicit selection. After a
                     // disconnect it may immediately re-publish the same phone by alias.
-                    let paused = defaults.bool(forKey: "wirelessRecoveryPaused")
+                    let paused = pendingForm != nil || defaults.bool(forKey: "wirelessRecoveryPaused")
                     let eligible = found.filter { !paused || $0.kind != .wireless }
                     let desired = eligible.first { $0.id == wantedID }
                     let device = desired ?? eligible.first { $0.id == selectedID } ?? eligible.first(where: \.ready) ?? eligible.first
@@ -249,6 +260,15 @@ final class DeskModel: ObservableObject {
 
     private func restoreIfNeeded(_ target: SavedWirelessDevice, found: [AndroidDevice], manual: Bool, changed: Bool) async {
         let current = found.first { $0.id == target.id }
+        // Don't replace a manual attempt with a background connect to the old IP.
+        // Keep a still-live verified selection until the new one succeeds.
+        if pendingForm != nil {
+            if selectedID != nil, current == nil || current != verifiedWireless {
+                verifiedWireless = nil
+                applySelection(nil)
+            }
+            return
+        }
         if !manual || !target.hasIdentity, let current, current.ready, current == verifiedWireless {
             if selectedID != current.id { applySelection(current.id) }
             return
@@ -317,6 +337,7 @@ final class DeskModel: ObservableObject {
 
     private func storeWireless(_ target: SavedWirelessDevice?) {
         clearNetworkRemedy()
+        pendingForm = nil
         awaitingPairedService = false
         lastRepairEndpoint = nil
         savedWireless = target
@@ -344,42 +365,68 @@ final class DeskModel: ObservableObject {
     private func presentWirelessError(_ error: Error, retry: WirelessRetry) async {
         clearNetworkRemedy()
         wifiError = true
-        guard let denial = error as? ADBAddressDenial else {
+        guard let failure = error as? ADBAddressFailure else {
             wifiMessage = error.localizedDescription
             return
         }
-        log(denial.reply, .warning)
-        wifiMessage = "正在从映台检测 " + denial.endpoint + "…"
-        let path = await probe(denial.endpoint)
+        log(failure.reply, .warning)
+        wifiMessage = "正在从映台检测 " + failure.endpoint + "…"
+        let path = await probe(failure.endpoint)
         guard !Task.isCancelled else { return }
-        showWirelessDiagnosis(path, denial: denial, retry: retry)
+        showWirelessDiagnosis(path, failure: failure, retry: retry)
     }
 
-    private func showWirelessDiagnosis(_ path: WirelessPath, denial: ADBAddressDenial, retry: WirelessRetry) {
+    private func showWirelessDiagnosis(_ path: WirelessPath, failure: ADBAddressFailure, retry: WirelessRetry) {
         clearNetworkRemedy()
         wifiError = true
-        let endpoint = denial.endpoint
+        let endpoint = failure.endpoint
+        let portHint: String
+        if case .form(.pairing, _, _) = retry {
+            portHint = "请核对手机配对弹窗里的端口，并保持弹窗打开。"
+        } else {
+            portHint = "请核对手机「无线调试」主页上的 IP 和连接端口。"
+        }
         switch path {
         case .localNetworkDenied:
             networkRemedy = .openSettings
             wifiMessage = "macOS 已阻止映台访问本地网络。请在系统弹窗或「本地网络」设置中允许映台，然后重新连接。"
         case .accessRestricted:
             networkRemedy = .openSettings
-            wifiMessage = "系统也拒绝了映台对 \(endpoint) 的访问。请检查「本地网络」中映台的权限，以及网络过滤工具对映台的规则。"
+            wifiMessage = "系统限制了映台对 \(endpoint) 的访问。请检查「本地网络」中映台的权限，以及网络过滤工具对映台的规则。"
+        case .reachable where failure.reason == .incomplete:
+            if let parts = WirelessAddress.parts(of: endpoint) { networkRemedy = .pair(host: parts.host) }
+            wifiMessage = "映台可以连通 \(endpoint)，但 ADB 未建立调试连接。使用 Android 无线调试时，请用手机上的新配对码重新配对此 Mac。"
         case .reachable where lastRepairEndpoint == endpoint:
             networkRemedy = .openSettings
-            wifiMessage = "映台可以连通 \(endpoint)，重启后的 ADB 仍被拒绝。请检查启动 ADB 的应用的本地网络权限，以及网络过滤工具对 adb 的规则。"
+            wifiMessage = "映台可以连通 \(endpoint)，重启后的 ADB 仍连接失败。请检查启动 ADB 的应用的本地网络权限，以及网络过滤工具对 adb 的规则。"
         case .reachable where tools.usesDefaultADBServer:
             networkRemedy = .restartADB
-            pendingRepair = (denial, retry)
-            wifiMessage = "映台可以连通 \(endpoint)，后台 ADB 访问该地址时被拒绝。可在这里重启空闲的 ADB，共用它的工具会短暂断开。"
+            pendingRepair = (failure, retry)
+            wifiMessage = "映台可以连通 \(endpoint)，后台 ADB 连接失败。可在这里重启空闲的 ADB，共用它的工具会短暂断开。"
         case .reachable:
             wifiMessage = "映台可以连通 \(endpoint)。请在自定义 ADB 服务所在的主机上检查它的网络访问权限。"
         case .refused:
-            wifiMessage = "\(endpoint) 拒绝了映台的 TCP 连接。请核对设备上当前显示的端口，再重新连接。"
+            wifiMessage = "\(endpoint) 拒绝了 TCP 连接。" + portHint
+        case .reachableViaWiFi:
+            wifiMessage = "通过 Wi-Fi 可以连通 \(endpoint)，Mac 默认的网络路径无法到达设备。如果同时接了网线，请暂时拔下网线再重试。"
+        case .noRoute:
+            wifiMessage = "映台无法通过当前网络到达 \(endpoint)。" + portHint + "请确认路由器允许局域网设备互访。"
         case .unavailable:
-            wifiMessage = "映台也未能连通 \(endpoint)。请在设备的「无线调试」中核对当前地址，并确认设备与 Mac 之间的网络可以互通。"
+            wifiMessage = "映台也未能连通 \(endpoint)。" + portHint + "请确认设备和 Mac 可以在局域网互访。"
         }
+    }
+
+    func openPairing() {
+        guard case .pair(let address) = networkRemedy, !wifiBusy, !active else { return }
+        clearNetworkRemedy()
+        wifiMethod = .pairing
+        host = address
+        pairPort = ""
+        pairCode = ""
+        pendingForm = currentForm
+        wifiMessage = ""
+        wifiError = false
+        page = .wireless
     }
 
     // Only the explicit recovery button may restart the shared server.
@@ -393,20 +440,20 @@ final class DeskModel: ObservableObject {
         }
         connectionRevision = UUID()
         wifiBusy = true
-        wifiMessage = "正在复查 \(repair.denial.endpoint) 和 ADB 设备列表…"
-        let path = await probe(repair.denial.endpoint)
+        wifiMessage = "正在复查 \(repair.failure.endpoint) 和 ADB 设备列表…"
+        let path = await probe(repair.failure.endpoint)
         guard !Task.isCancelled else {
             wifiBusy = false
             return
         }
         guard path == .reachable else {
-            showWirelessDiagnosis(path, denial: repair.denial, retry: repair.retry)
+            showWirelessDiagnosis(path, failure: repair.failure, retry: repair.retry)
             wifiBusy = false
             return
         }
         do {
-            if try await tools.restartIdleADB(for: repair.denial.endpoint) {
-                lastRepairEndpoint = repair.denial.endpoint
+            if try await tools.restartIdleADB(for: repair.failure.endpoint) {
+                lastRepairEndpoint = repair.failure.endpoint
                 log("已请求从映台重新启动本机空闲的 ADB 服务。", .success)
             }
         } catch {
@@ -649,10 +696,12 @@ final class DeskModel: ObservableObject {
                 switch wifiMethod {
                 case .direct:
                     let target = try await tools.directTarget(host: host, port: connectPort, previous: savedWireless)
+                    pendingForm = target.endpoint == savedWireless?.endpoint ? nil : currentForm
                     try await activateWireless(target, found: try await tools.listedDevices(), updateForm: true)
                     wifiMessage = "已连接 " + (selectedID ?? target.id) + "，可前往投屏控制。"
                 case .pairing:
                     let endpoint = try WirelessAddress.endpoint(host: host, port: pairPort)
+                    pendingForm = currentForm
                     wifiMessage = "正在向手机提交配对码…"
                     let paired = try await tools.pair(at: endpoint, code: pairCode)
                     pairCode = ""
@@ -679,12 +728,13 @@ final class DeskModel: ObservableObject {
             wifiBusy = false
             await scan()
         } catch {
-            if wifiMethod == .usb, let denial = error as? ADBAddressDenial,
-               let parts = WirelessAddress.parts(of: denial.endpoint) {
+            if wifiMethod == .usb, let failure = error as? ADBAddressFailure,
+               let parts = WirelessAddress.parts(of: failure.endpoint) {
                 // tcpip already succeeded; retry only the wireless leg.
                 host = parts.host
                 connectPort = parts.port
                 wifiMethod = .direct
+                pendingForm = currentForm
             }
             await presentWirelessError(error, retry: currentForm)
             wifiBusy = false

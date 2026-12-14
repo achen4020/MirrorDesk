@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import XCTest
 @testable import MirrorDesk
 
@@ -374,10 +375,84 @@ final class MirrorDeskTests: XCTestCase {
     func testPermissionFailureIdentifiesTheADBTarget() {
         let reply = CommandOutput(status: 0, text: "failed to connect to '192.168.8.20:5555': Operation not permitted")
         XCTAssertThrowsError(try reply.connected(to: "192.168.8.20:5555")) { error in
-            XCTAssertEqual((error as? ADBAddressDenial)?.endpoint, "192.168.8.20:5555")
+            XCTAssertEqual((error as? ADBAddressFailure)?.endpoint, "192.168.8.20:5555")
+            XCTAssertEqual((error as? ADBAddressFailure)?.reason, .denied)
             XCTAssertTrue(error.localizedDescription.contains("Operation not permitted"))
         }
         XCTAssertNoThrow(try reply.checkAccess(to: "192.168.8.20:555"))
+    }
+
+    func testNoRouteMatchesOnlyTheReportedEndpointRegardlessOfExitCode() {
+        let endpoint = "192.0.2.105:35601"
+        for status: Int32 in [0, 1] {
+            let reply = CommandOutput(status: status, text: "failed to connect to '\(endpoint)': No route to host")
+            XCTAssertThrowsError(try reply.checkAccess(to: endpoint)) { error in
+                XCTAssertEqual((error as? ADBAddressFailure)?.reason, .noRoute)
+            }
+            XCTAssertNoThrow(try reply.checkAccess(to: "192.0.2.105:3560"))
+            XCTAssertNoThrow(try reply.checkAccess(to: "192.0.2.59:35601"))
+        }
+        let ipv6 = "[fd00::3]:37123"
+        let down = CommandOutput(status: 1, text: "cannot connect to \(ipv6): Host is down")
+        XCTAssertThrowsError(try down.connected(to: ipv6)) { error in
+            XCTAssertEqual((error as? ADBAddressFailure)?.reason, .noRoute)
+        }
+        XCTAssertEqual(WirelessPath.failure(.posix(.EHOSTUNREACH), localNetworkDenied: false), .noRoute)
+        XCTAssertEqual(WirelessPath.failure(.posix(.ENETUNREACH), localNetworkDenied: true), .localNetworkDenied)
+        XCTAssertEqual(WirelessPath.failure(.posix(.ECONNREFUSED), localNetworkDenied: false), .refused)
+    }
+
+    @MainActor
+    func testNoRouteDistinguishesPrivacyAndWifiPathWithoutRestartingADB() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let endpoint = "192.0.2.105:35601"
+        try rig.write(endpoint, to: "no-route")
+        var path = WirelessPath.localNetworkDenied
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
+                              probe: { _ in path })
+        model.host = "192.0.2.105"
+        model.connectPort = "35601"
+        await model.wirelessAction()
+        XCTAssertEqual(model.networkRemedy, .openSettings)
+        path = .noRoute
+        await model.wirelessAction()
+        XCTAssertNil(model.networkRemedy)
+        XCTAssertTrue(model.wifiMessage.contains(endpoint))
+        XCTAssertFalse(model.wifiMessage.contains("权限"))
+        path = .reachableViaWiFi
+        await model.wirelessAction()
+        XCTAssertNil(model.networkRemedy)
+        XCTAssertTrue(model.wifiMessage.contains("网线"))
+        XCTAssertTrue(model.hasWirelessTarget)
+        model.connectPort = "35602"
+        await model.reconnectWireless()
+        XCTAssertEqual(model.page, .wireless)
+        XCTAssertFalse(try rig.trace().contains("35602"))
+        XCTAssertFalse(try rig.trace().contains("kill-server"))
+    }
+
+    @MainActor
+    func testNoRouteCanRecoverWhenAppReachesDeviceAndADBIsIdle() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let endpoint = "192.0.2.105:35601"
+        try rig.write(endpoint, to: "no-route")
+        try rig.write("", to: "no-usb")
+        var checked = [String]()
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
+                              probe: { checked.append($0); return .reachable })
+        model.host = "192.0.2.105"
+        model.connectPort = "35601"
+        await model.wirelessAction()
+        XCTAssertEqual(checked, [endpoint])
+        XCTAssertEqual(model.networkRemedy, .restartADB)
+        XCTAssertFalse(model.wifiMessage.contains("被拒绝"))
+        XCTAssertFalse(try rig.trace().contains("kill-server"))
+        await model.restartADBAndRetry()
+        XCTAssertEqual(checked, [endpoint, endpoint])
+        XCTAssertEqual(model.selectedID, endpoint, model.wifiMessage)
+        XCTAssertNil(model.networkRemedy)
     }
 
     @MainActor
@@ -539,7 +614,8 @@ final class MirrorDeskTests: XCTestCase {
     func testUSBSwitchConfirmsWirelessTransportAndHandlesErrors() async throws {
         let rig = try TestRig()
         defer { rig.clean() }
-        let model = rig.model()
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
+                              probe: { _ in .refused })
         await model.scan()
         model.wifiMethod = .usb
         model.usbPort = "5557"
@@ -717,9 +793,12 @@ private struct TestRig {
       pair)
         read -r code
         if [ "$code" != "002350" ]; then echo "Failed to pair"; exit 0; fi
+        rm -f incomplete-connect
         if [ -f pair-guid ]; then echo "Successfully paired to $2 [guid=$(cat pair-guid)]"; else echo "Successfully paired to $2"; fi ;;
       connect)
         if [ -f deny-connect ]; then echo "failed to connect to '$2': Operation not permitted"; exit 0; fi
+        if [ -f no-route ] && [ "$2" = "$(cat no-route)" ]; then echo "failed to connect to '$2': No route to host"; exit 0; fi
+        if [ -f incomplete-connect ]; then echo "failed to connect to $2"; exit 0; fi
         if [ -f reject-address ] && [ "$2" = "$(cat reject-address)" ]; then echo "failed to connect to $2: Connection refused"; exit 0; fi
         if [ -f offline ] && [ -f address ] && [ "$2" = "$(cat address)" ]; then echo "already connected to $2"; exit 0; fi
         if [ "$2" = "192.168.8.20:123" ]; then echo "failed to connect to $2"; exit 0; fi
@@ -730,7 +809,7 @@ private struct TestRig {
         rm -f address offline
         echo "disconnected $2" ;;
       kill-server) : ;;
-      start-server) if [ ! -f deny-after-restart ]; then rm -f deny-connect; fi ;;
+      start-server) if [ ! -f deny-after-restart ]; then rm -f deny-connect no-route; fi ;;
       -s)
         case "$3" in
           shell)
@@ -808,6 +887,75 @@ final class WirelessRecoveryTests: XCTestCase {
         await model.wirelessAction()
         XCTAssertEqual(model.selectedID, oldEndpoint, model.wifiMessage)
         return model
+    }
+
+    @MainActor
+    func testFailedNewAddressSuppressesOldReconnectAndRetainsVerifiedIdentity() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        _ = try await linked(rig)
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("address"))
+        let current = "192.0.2.105:35601"
+        try rig.write(current, to: "no-route")
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
+                              probe: { _ in .unavailable })
+        model.host = "192.0.2.105"
+        model.connectPort = "35601"
+        await model.wirelessAction()
+        let message = model.wifiMessage
+        XCTAssertTrue(message.contains(current))
+        await model.scan()
+        await model.scan(manual: true)
+        XCTAssertEqual(model.wifiMessage, message)
+        XCTAssertNil(model.selectedID)
+        XCTAssertNil(model.networkRemedy)
+        XCTAssertEqual(rig.model().savedWireless?.endpoint, oldEndpoint)
+        XCTAssertEqual(rig.model().savedWireless?.serial, "USB-012")
+        let attempts = try rig.trace().components(separatedBy: .newlines).filter { $0.hasPrefix("connect ") }
+        XCTAssertEqual(attempts, ["connect " + oldEndpoint, "connect " + current])
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("no-route"))
+        await model.reconnectWireless()
+        XCTAssertEqual(model.selectedID, current)
+        XCTAssertEqual(rig.model().savedWireless?.endpoint, current)
+    }
+
+    @MainActor
+    func testRediscoveredPhoneRequiresPairingAfterRouteRecovers() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        _ = try await linked(rig)
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("address"))
+        let current = "192.0.2.105:35601"
+        try rig.write("\(guid) _adb-tls-connect._tcp. \(current)", to: "mdns")
+        try rig.write(current, to: "no-route")
+        try rig.write("", to: "incomplete-connect")
+        let model = DeskModel(defaults: UserDefaults(suiteName: rig.suite)!, fixedTools: rig.tools,
+                              probe: { _ in .reachable })
+        await model.scan()
+        XCTAssertEqual(model.networkRemedy, .restartADB)
+        await model.restartADBAndRetry()
+        XCTAssertEqual(model.networkRemedy, .pair(host: "192.0.2.105"))
+        XCTAssertEqual(model.savedWireless?.endpoint, oldEndpoint)
+        model.pairPort = "44444"
+        model.pairCode = "123456"
+        model.openPairing()
+        XCTAssertEqual(model.wifiMethod, .pairing)
+        XCTAssertEqual(model.host, "192.0.2.105")
+        XCTAssertTrue(model.pairPort.isEmpty && model.pairCode.isEmpty)
+        await model.scan(manual: true)
+        try rig.write(guid, to: "pair-guid")
+        model.pairPort = "33001"
+        model.pairCode = "002350"
+        await model.wirelessAction()
+        XCTAssertEqual(model.selectedID, current, model.wifiMessage)
+        XCTAssertEqual(rig.model().savedWireless?.endpoint, current)
+        XCTAssertFalse(model.wifiError)
+        XCTAssertNil(model.networkRemedy)
+        let calls = try rig.trace().components(separatedBy: .newlines)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("pair ") }, ["pair 192.0.2.105:33001"])
+        XCTAssertEqual(calls.filter { $0 == "kill-server" }.count, 1)
+        XCTAssertFalse(calls.contains("connect 192.0.2.105:33001"))
+        XCTAssertFalse(model.logs.contains { $0.text.contains("002350") })
     }
 
     @MainActor

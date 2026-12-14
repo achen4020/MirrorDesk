@@ -13,13 +13,20 @@ struct CommandOutput {
     }
 
     func checkAccess(to endpoint: String) throws {
+        let address = endpoint.lowercased()
         for line in text.components(separatedBy: .newlines) {
             let message = line.lowercased().trimmingCharacters(in: .whitespaces)
-            let address = endpoint.lowercased()
-            guard message.contains(" '\(address)':") || message.contains(" \(address):") else { continue }
-            if message.hasSuffix(": operation not permitted") || message.hasSuffix(": permission denied") {
-                throw ADBAddressDenial(endpoint: endpoint, reply: String(line.suffix(600)))
+            guard let separator = message.range(of: ": ", options: .backwards) else { continue }
+            let prefix = message[..<separator.lowerBound]
+            guard prefix.hasSuffix(" '\(address)'") || prefix.hasSuffix(" \(address)") else { continue }
+            let reason: ADBAddressFailure.Reason
+            switch message[separator.upperBound...] {
+            case "operation not permitted", "permission denied": reason = .denied
+            case "no route to host", "host is down", "network is unreachable", "network is down": reason = .noRoute
+            case "operation timed out", "connection timed out": reason = .timeout
+            default: continue
             }
+            throw ADBAddressFailure(endpoint: endpoint, reason: reason, reply: String(line.suffix(600)))
         }
     }
 
@@ -27,6 +34,14 @@ struct CommandOutput {
         try checkAccess(to: endpoint)
         if text.localizedCaseInsensitiveContains("failed to authenticate") {
             throw DeskError("手机未接受这台 Mac 的调试授权。请解锁手机确认授权，或在「无线调试」中重新配对。")
+        }
+        // Some adb versions omit the TLS failure reason and still exit successfully.
+        let bareFailure = "failed to connect to " + endpoint.lowercased()
+        for line in text.components(separatedBy: .newlines) {
+            let message = line.trimmingCharacters(in: .whitespaces).lowercased()
+            if message == bareFailure || message == "failed to connect to '\(endpoint.lowercased())'" {
+                throw ADBAddressFailure(endpoint: endpoint, reason: .incomplete, reply: line)
+            }
         }
         let reply = try checked("无线连接")
         let ok = reply.components(separatedBy: .newlines).contains {

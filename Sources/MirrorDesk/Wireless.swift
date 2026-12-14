@@ -267,10 +267,11 @@ extension Toolchain {
         _ = try await runADB(["-s", device.id, "tcpip", String(number)]).checked("启用无线端口")
         await progress("正在连接 " + endpoint + "…")
         var last = ""
-        for delay in [550, 900, 1500, 2200] {
+        let delays = [550, 900, 1500, 2200]
+        for delay in delays {
             try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
             do { try await connect(to: endpoint); return endpoint }
-            catch let denial as ADBAddressDenial { throw denial }
+            catch let failure as ADBAddressFailure where failure.reason == .denied || delay == delays.last { throw failure }
             catch { last = error.localizedDescription }
         }
         throw DeskError("手机已切换到 TCP/IP 模式。请在「IP 直连」中重试 \(endpoint)。\n" + last)

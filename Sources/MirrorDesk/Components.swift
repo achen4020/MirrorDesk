@@ -16,6 +16,9 @@ struct WirelessRemedyButton: View {
             Button("重启 ADB 并重试") { Task { await model.restartADBAndRetry() } }
                 .disabled(model.wifiBusy || model.scanning || model.active)
                 .help("仅在本机 ADB 的设备列表为空时重启服务，并从映台重试连接。")
+        case .pair:
+            Button("重新配对此 Mac") { model.openPairing() }
+                .disabled(model.wifiBusy || model.active)
         case nil: EmptyView()
         }
     }
