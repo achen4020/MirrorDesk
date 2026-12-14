@@ -48,6 +48,7 @@ struct AndroidDevice: Identifiable, Equatable {
             else { kind = .usb }
             let label = parts.first(where: { $0.hasPrefix("model:") }).map { String($0.dropFirst(6)).replacingOccurrences(of: "_", with: " ") }
             let transport = parts.first { $0.hasPrefix("transport_id:") }
+                .flatMap { UInt64($0.dropFirst("transport_id:".count)) }.map(String.init)
             return AndroidDevice(id: id, state: parts[1], model: label ?? id, kind: kind, transportID: transport)
         }
     }

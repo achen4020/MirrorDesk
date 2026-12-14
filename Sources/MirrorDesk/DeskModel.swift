@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 
-enum DeskPage: String, CaseIterable { case mirror = "投屏控制", wireless = "无线连接", logs = "运行日志", tools = "工具设置" }
+enum DeskPage: String, CaseIterable { case mirror = "投屏控制", files = "手机文件", wireless = "无线连接", logs = "运行日志", tools = "工具设置" }
 enum WirelessMethod: String, CaseIterable { case direct = "IP 直连", pairing = "配对码", usb = "USB 转无线" }
 enum WirelessRemedy: Equatable { case openSettings, restartADB, pair(host: String) }
 
@@ -13,6 +13,7 @@ private enum WirelessRetry: Equatable {
 
 @MainActor
 final class DeskModel: ObservableObject {
+    let files = PhoneBrowser()
     @Published var page = DeskPage.mirror
     @Published var options: MirrorOptions {
         didSet { if let value = try? JSONEncoder().encode(options) { defaults.set(value, forKey: "mirrorOptions") } }
@@ -98,6 +99,11 @@ final class DeskModel: ObservableObject {
     }
 
     var selected: AndroidDevice? { devices.first { $0.id == selectedID } }
+    var fileConnection: AndroidFiles? {
+        guard let device = selected, device.ready, tools.adb != nil else { return nil }
+        if device.kind == .wireless, device != verifiedWireless { return nil }
+        return AndroidFiles(tools: tools, device: device, wireless: device.kind == .wireless ? savedWireless : nil)
+    }
     var active: Bool { phase != .idle }
     var engineReady: Bool { tools.ready && engineCompatible && versions["adb"] != "无法运行" }
     var selectedName: String { deviceModel.isEmpty ? selected?.model ?? "" : deviceModel }

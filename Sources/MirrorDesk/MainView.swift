@@ -15,6 +15,7 @@ struct MainView: View {
                     }
                 }.padding(.horizontal, 9).padding(.bottom, 29)
                 railButton(.mirror, icon: "macwindow")
+                railButton(.files, icon: "folder")
                 railButton(.wireless, icon: "wifi")
                 railButton(.logs, icon: "text.alignleft")
                 Spacer()
@@ -32,6 +33,7 @@ struct MainView: View {
             Group {
                 switch model.page {
                 case .mirror: MirrorView(model: model)
+                case .files: PhoneFilesView(model: model, files: model.files)
                 case .wireless: WirelessView(model: model)
                 case .logs: LogView(model: model)
                 case .tools: ToolsView(model: model)
@@ -40,6 +42,9 @@ struct MainView: View {
         }
         .frame(minWidth: 765, minHeight: 500)
         .background(Ink.canvas).tint(Ink.accent)
+        .onChange(of: model.fileConnection) { target in
+            model.files.attach(target, load: model.page == .files)
+        }
         .alert("操作未完成", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
             Button("查看日志") { model.page = .logs; model.notice = nil }
             Button("好", role: .cancel) { model.notice = nil }

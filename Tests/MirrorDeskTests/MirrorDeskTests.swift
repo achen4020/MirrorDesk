@@ -18,6 +18,7 @@ final class MirrorDeskTests: XCTestCase {
         emulator-5554 device model:Tablet
         """)
         XCTAssertEqual(list.map(\.kind), [.usb, .usb, .wireless, .wireless, .emulator])
+        XCTAssertEqual(list.first?.transportID, "1")
         XCTAssertEqual(list[0].model, "Pixel 8")
         XCTAssertEqual(list[1].stateName, "等待手机授权")
         XCTAssertFalse(list[2].ready)
@@ -745,7 +746,7 @@ final class MirrorDeskTests: XCTestCase {
     }
 }
 
-private struct TestRig {
+struct TestRig {
     let folder: URL
     let suite = "app.mirrordesk.tests." + UUID().uuidString
     let tools: Toolchain
@@ -810,6 +811,21 @@ private struct TestRig {
         echo "disconnected $2" ;;
       kill-server) : ;;
       start-server) if [ ! -f deny-after-restart ]; then rm -f deny-connect no-route; fi ;;
+      -t)
+        [ "$2" = "2" ] || exit 17
+        case "$3" in
+          shell)
+            case "$5" in
+              *"find . -mindepth"*) cat listing ;;
+              *"pm install"*) cat install-result ;;
+            esac ;;
+          install) cat install-result ;;
+          push) if [ -f hold ]; then exec /bin/sleep 20; fi ;;
+          pull)
+            printf 'payload' > "$5"
+            if [ -f fail-pull ]; then exit 12; fi ;;
+          *) exit 18 ;;
+        esac ;;
       -s)
         case "$3" in
           shell)

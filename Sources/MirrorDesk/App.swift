@@ -9,7 +9,17 @@ final class DeskDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, model.active else { return .terminateNow }
+        guard let model else { return .terminateNow }
+        if let task = model.files.task {
+            Task {
+                await task.value
+                if self.applicationShouldTerminate(sender) == .terminateNow {
+                    sender.reply(toApplicationShouldTerminate: true)
+                }
+            }
+            return .terminateLater
+        }
+        guard model.active else { return .terminateNow }
         var replied = false
         let finish: () -> Void = { [weak self] in
             guard !replied else { return }
@@ -51,7 +61,10 @@ struct MirrorDeskApp: App {
                     .keyboardShortcut(",")
             }
             CommandMenu("投屏") {
-                Button("刷新设备") { Task { await model.scan(manual: true) } }
+                Button(model.page == .files ? "刷新文件" : "刷新设备") {
+                    if model.page == .files, model.fileConnection != nil { model.files.open(model.files.folder) }
+                    else { Task { await model.scan(manual: true) } }
+                }
                     .keyboardShortcut("r")
                     .disabled(model.scanning || model.wifiBusy || model.tools.adb == nil)
                 Button(model.active ? "停止投屏" : "开始投屏") {
@@ -59,6 +72,7 @@ struct MirrorDeskApp: App {
                 }
                 .disabled(model.phase == .stopping || (!model.active && (model.wifiBusy || !model.installProgress.isEmpty || !model.engineReady || model.selected?.ready != true)))
                 Divider()
+                Button("手机文件") { model.page = .files }.keyboardShortcut("2")
                 Button("无线连接") { model.page = .wireless }
                 Button("运行日志") { model.page = .logs }
             }

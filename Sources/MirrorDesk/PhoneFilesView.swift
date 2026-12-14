@@ -1,0 +1,331 @@
+import AppKit
+import QuickLook
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct PhoneFilesView: View {
+    @ObservedObject var model: DeskModel
+    @ObservedObject var files: PhoneBrowser
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            HStack(spacing: 10) {
+                SectionTitle(title: "手机文件")
+                Spacer()
+                DeviceMenu(model: model, title: deviceTitle).disabled(files.busy)
+                if files.connection != nil {
+                    Button { pickFiles(apk: true) } label: {
+                        Label("安装 APK", systemImage: "shippingbox")
+                    }
+                    .buttonStyle(.borderedProminent).disabled(files.busy)
+                    .help("从 Mac 选择 APK 并安装到当前设备")
+                }
+            }
+            if files.connection == nil {
+                placeholder
+            } else {
+                VStack(spacing: 0) {
+                    navigation.padding(12)
+                    Divider()
+                    actions.padding(.horizontal, 12).padding(.vertical, 9)
+                    Divider()
+                    table
+                    Divider()
+                    footer
+                }
+                .background(Ink.surface, in: RoundedRectangle(cornerRadius: 12))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(files.dragging ? Ink.accent : Ink.line, lineWidth: files.dragging ? 2 : 1))
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard !files.busy, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+                    files.upload(urls)
+                    return true
+                } isTargeted: { files.dragging = $0 }
+            }
+        }
+        .padding(24)
+        .onAppear { files.attach(model.fileConnection, load: true) }
+        .onDisappear { files.preview = nil }
+        .quickLookPreview($files.preview)
+        .sheet(item: $files.editor) { form in
+            PhoneEditorSheet(files: files, form: form)
+        }
+        .alert("从手机删除 \(files.deleting.count) 项？",
+               isPresented: Binding(get: { !files.deleting.isEmpty }, set: { if !$0 { files.deleting = [] } }),
+               presenting: files.deleting) { entries in
+            Button("删除", role: .destructive) { files.delete(entries) }
+            Button("取消", role: .cancel) {}
+        } message: { entries in
+            let names = entries.prefix(3).map(\.id).joined(separator: "、")
+            Text("将永久删除「\(names)」\(entries.count > 3 ? "等项目" : "")及所选文件夹中的内容。")
+        }
+    }
+
+    private var deviceTitle: String {
+        guard let device = model.selected else { return "选择设备" }
+        return device.model + " · " + device.kind.rawValue
+    }
+
+    private var placeholder: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "externaldrive.badge.wifi").font(.system(size: 36)).foregroundStyle(Ink.accent)
+            Subhead(title: model.selected?.stateName ?? "连接 Android 设备")
+            Text("用 USB 或无线调试连接手机，并在手机上允许这台 Mac 调试。")
+                .foregroundStyle(Ink.secondary).multilineTextAlignment(.center)
+            HStack {
+                Button("刷新设备") { Task { await model.scan(manual: true) } }
+                    .disabled(model.wifiBusy || model.scanning || model.tools.adb == nil)
+                Button(model.tools.adb == nil ? "设置 ADB" : "无线连接") {
+                    model.page = model.tools.adb == nil ? .tools : .wireless
+                }.buttonStyle(.borderedProminent)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Ink.surface, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var navigation: some View {
+        HStack(spacing: 10) {
+            Button { files.open(files.folder.parent) } label: { Image(systemName: "chevron.left") }
+                .disabled(files.folder == .root).help("返回上一级")
+            Menu {
+                Button("手机存储") { files.open(.root) }
+                Divider()
+                ForEach(["Download", "DCIM", "Pictures", "Movies", "Music", "Documents"], id: \.self) { name in
+                    Button(name) {
+                        if let path = try? PhonePath.root.child(name) { files.open(path) }
+                    }
+                }
+            } label: {
+                Label("前往", systemImage: "folder")
+            }.fixedSize()
+            Button("手机存储") { files.open(.root) }.buttonStyle(.link).fixedSize()
+            if files.folder != .root {
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Ink.secondary)
+                Menu {
+                    ForEach(Array(files.folder.components.indices), id: \.self) { index in
+                        Button(files.folder.components[index]) {
+                            let components = files.folder.components.prefix(index + 1)
+                            if let path = try? components.reduce(PhonePath.root, { try $0.child($1) }) { files.open(path) }
+                        }
+                    }
+                } label: {
+                    Text(files.folder.name).lineLimit(1).truncationMode(.middle)
+                }.menuStyle(.borderlessButton).help(files.folder.path)
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(Ink.secondary)
+                TextField("搜索当前文件夹", text: $files.query).textFieldStyle(.plain)
+                if !files.query.isEmpty {
+                    Button { files.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(Ink.secondary)
+                }
+            }.padding(.horizontal, 8).padding(.vertical, 5)
+                .background(Ink.canvas, in: RoundedRectangle(cornerRadius: 6))
+                .frame(minWidth: 116, idealWidth: 156, maxWidth: 188)
+            Button { files.open(files.folder) } label: { Image(systemName: "arrow.clockwise") }
+                .help("刷新当前文件夹（⌘R）")
+        }
+        .disabled(files.busy)
+    }
+
+    private var actions: some View {
+        HStack(spacing: 9) {
+            Menu {
+                Button("新建文件夹") { files.editor = .folder }
+                Button("新建文本文件") { files.editor = .text }
+            } label: { Label("新建", systemImage: "plus") }.fixedSize()
+            Button { pickFiles(apk: false) } label: {
+                Label("上传", systemImage: "arrow.up.to.line")
+            }.help("从 Mac 上传文件或文件夹，也可从 Finder 拖入")
+            Button { download(files.selected) } label: {
+                Label("下载到 Mac", systemImage: "arrow.down.to.line")
+            }.disabled(files.selection.isEmpty)
+            Spacer(minLength: 0)
+            Button {
+                if let item = files.selected.first { files.editor = .rename(item) }
+            } label: { Image(systemName: "pencil") }.disabled(files.selection.count != 1).help("重命名")
+            Button { files.deleting = files.selected } label: { Image(systemName: "trash") }
+                .disabled(files.selection.isEmpty).help("从手机删除")
+            Menu {
+                Picker("排序", selection: $files.order) {
+                    ForEach(FileOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+            } label: { Image(systemName: "arrow.up.arrow.down") }.fixedSize().help("排序")
+        }
+        .disabled(files.busy)
+    }
+
+    private var table: some View {
+        let entries = files.visible
+        return Table(entries, selection: $files.selection) {
+            TableColumn("名称") { file in
+                HStack(spacing: 8) {
+                    Image(systemName: symbol(file)).foregroundStyle(file.isFolder || file.isAPK ? Ink.accent : Ink.secondary)
+                        .font(.system(size: 15)).frame(width: 20)
+                    Text(file.id).lineLimit(1).truncationMode(.middle).help(file.id)
+                    if file.isAPK {
+                        Spacer(minLength: 4)
+                        Button("安装") { files.install(file) }.buttonStyle(.borderless)
+                            .help("安装到当前设备").disabled(files.busy)
+                    }
+                }.padding(.vertical, 4)
+            }.width(min: 160, ideal: 320)
+            TableColumn("大小") { file in
+                Text(file.isFolder ? "—" : ByteCountFormatter.string(fromByteCount: file.bytes, countStyle: .file))
+                    .foregroundStyle(Ink.secondary).lineLimit(1)
+            }.width(min: 70, ideal: 88, max: 112)
+            TableColumn("修改时间") { file in
+                Text(file.modified, format: .dateTime.year().month(.twoDigits).day().hour().minute())
+                    .font(.caption).foregroundStyle(Ink.secondary).lineLimit(1)
+            }.width(min: 128, ideal: 145, max: 170)
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .contextMenu(forSelectionType: String.self) { ids in
+            let targets = entries.filter { ids.contains($0.id) }
+            if !targets.isEmpty {
+                contextActions(targets).disabled(files.busy)
+            }
+        } primaryAction: { ids in
+            guard !files.busy, ids.count == 1, let item = entries.first(where: { ids.contains($0.id) }) else { return }
+            if item.isFolder { files.open(item.location) }
+            else if item.isText { files.edit(item) }
+            else { files.quickLook(item) }
+        }
+        .onDeleteCommand {
+            if !files.busy { files.deleting = files.selected }
+        }
+        .overlay {
+            if entries.isEmpty && !files.busy && !files.failed {
+                Text(files.query.isEmpty ? "文件夹为空，可从 Finder 拖入文件" : "没有匹配的项目")
+                    .foregroundStyle(Ink.secondary).allowsHitTesting(false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func contextActions(_ entries: [PhoneItem]) -> some View {
+        if entries.count == 1, let file = entries.first {
+            if file.isFolder {
+                Button("打开文件夹") { files.open(file.location) }
+            } else {
+                if file.isAPK { Button("安装 APK") { files.install(file) } }
+                Button("快速查看") { files.quickLook(file) }
+                Button("编辑文本") { files.edit(file) }.disabled(file.isAPK)
+            }
+            Button("重命名") { files.editor = .rename(file) }
+            Divider()
+        }
+        Button("下载到 Mac…") { download(entries) }
+        Button("删除…", role: .destructive) { files.deleting = entries }
+    }
+
+    private func symbol(_ file: PhoneItem) -> String {
+        if file.isFolder { return "folder.fill" }
+        if file.isAPK { return "shippingbox.fill" }
+        if file.isText { return "doc.text" }
+        switch (file.id as NSString).pathExtension.lowercased() {
+        case "jpg", "jpeg", "png", "heic", "webp", "gif": return "photo"
+        case "mp4", "mkv", "mov", "webm": return "film"
+        case "m4a", "mp3", "wav", "flac": return "music.note"
+        case "zip", "rar", "7z", "gz": return "doc.zipper"
+        default: return "doc"
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 9) {
+            if files.busy {
+                ProgressView().controlSize(.small)
+                Text(files.progress).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if files.cancellable { Button("取消") { files.cancel() } }
+            } else {
+                if !files.status.isEmpty {
+                    Image(systemName: files.failed ? "exclamationmark.circle" : "checkmark.circle")
+                        .foregroundStyle(files.failed ? Color.orange : Ink.accent)
+                    Text(files.status).lineLimit(3).textSelection(.enabled).help(files.status)
+                }
+                if !files.downloaded.isEmpty {
+                    Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting(files.downloaded) }
+                        .buttonStyle(.link)
+                }
+                Spacer(minLength: 2)
+                Text(files.selection.isEmpty ? "\(files.visible.count) 项" : "已选 \(files.selection.count) 项").fixedSize()
+            }
+        }.font(.caption).foregroundStyle(Ink.secondary)
+            .padding(.horizontal, 14).padding(.vertical, 10).frame(minHeight: 40)
+    }
+
+    private func pickFiles(apk: Bool) {
+        let target = files.connection
+        let panel = NSOpenPanel()
+        panel.title = apk ? "选择安装到 \(deviceTitle) 的 APK" : "上传到 \(files.folder.path)"
+        panel.prompt = apk ? "安装" : "上传"
+        panel.canChooseDirectories = !apk
+        panel.allowsMultipleSelection = !apk
+        if apk, let type = UTType(filenameExtension: "apk") { panel.allowedContentTypes = [type] }
+        guard panel.runModal() == .OK, target == files.connection else { return }
+        if apk, let url = panel.url { files.install(url) }
+        else if !apk { files.upload(panel.urls) }
+    }
+
+    private func download(_ entries: [PhoneItem]) {
+        let target = files.connection
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        guard let folder = chooseDirectory(title: "下载到 Mac", current: downloads), target == files.connection else { return }
+        files.download(entries, to: folder)
+    }
+}
+
+private final class FileDraft: ObservableObject {
+    @Published var name: String
+    @Published var text = ""
+
+    init(_ form: FileEditor) {
+        name = form.initialName
+        if case .edit(let document) = form { text = document.text }
+    }
+}
+
+private struct PhoneEditorSheet: View {
+    @ObservedObject var files: PhoneBrowser
+    let form: FileEditor
+    @StateObject private var draft: FileDraft
+
+    init(files: PhoneBrowser, form: FileEditor) {
+        self.files = files
+        self.form = form
+        _draft = StateObject(wrappedValue: FileDraft(form))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Subhead(title: form.title)
+            if case .edit = form {
+                Text(draft.name).lineLimit(1).truncationMode(.middle)
+            } else {
+                TextField("名称", text: $draft.name).textFieldStyle(.roundedBorder)
+            }
+            if form.editsText {
+                TextEditor(text: $draft.text)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(minHeight: 245)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Ink.line))
+            }
+            if files.failed { Text(files.status).foregroundStyle(.orange).lineLimit(3).textSelection(.enabled) }
+            HStack {
+                if files.busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("取消") { files.editor = nil }.keyboardShortcut(.cancelAction)
+                Button("保存") { files.save(form, name: draft.name, text: draft.text) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .disabled(files.busy)
+        .interactiveDismissDisabled(files.busy)
+        .padding(22).frame(width: form.editsText ? 520 : 350)
+    }
+}
