@@ -68,6 +68,7 @@ final class PhoneBrowser: ObservableObject {
     @Published private(set) var status = ""
     @Published private(set) var failed = false
     @Published private(set) var progress = ""
+    @Published private(set) var uploadProgress: UploadProgress?
     @Published private(set) var cancellable = false
     @Published private(set) var downloaded: [URL] = []
     private var previewDirectory: URL?
@@ -86,6 +87,7 @@ final class PhoneBrowser: ObservableObject {
             task?.cancel()
             task = nil
             progress = ""
+            uploadProgress = nil
             cancellable = false
             status = ""
             failed = false
@@ -145,6 +147,7 @@ final class PhoneBrowser: ObservableObject {
                 guard self.session == session else { return }
                 if Task.isCancelled { finishCancellation(refresh: refresh); return }
                 failed = true
+                uploadProgress = nil
                 status = error.localizedDescription
             }
             guard self.session == session else { return }
@@ -175,6 +178,7 @@ final class PhoneBrowser: ObservableObject {
 
     private func finish() {
         progress = ""
+        uploadProgress = nil
         cancellable = false
         task = nil
     }
@@ -250,9 +254,19 @@ final class PhoneBrowser: ObservableObject {
     }
 
     func upload(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
         let folder = folder
-        batch("上传", items: urls, name: \.lastPathComponent, refresh: true, canCancel: true) { client, url in
-            try await client.upload(url, into: folder)
+        let session = session
+        perform("正在计算上传大小…", refresh: true, canCancel: true) { client in
+            try await client.upload(urls, into: folder) { update in
+                guard self.session == session else { return }
+                if self.uploadProgress?.itemIndex != update.itemIndex {
+                    let name = urls[update.itemIndex].lastPathComponent
+                    self.progress = "上传 \(update.itemIndex + 1)/\(urls.count) · \(name)"
+                }
+                self.uploadProgress = update
+            }
+            return "已上传 \(urls.count) 项"
         }
     }
 

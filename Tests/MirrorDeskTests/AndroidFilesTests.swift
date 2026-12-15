@@ -147,6 +147,85 @@ final class AndroidFilesTests: XCTestCase {
     }
 
     @MainActor
+    func testUploadTracksBytesAcrossFileAndNestedFolderBeforePushFinishes() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let browser = PhoneBrowser()
+        let phone = try await client(rig)
+        browser.attach(phone, load: false)
+        try rig.write("", to: "listing")
+        try rig.write("1234", to: "first.txt")
+        let folder = rig.folder.appendingPathComponent("照片")
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder.appendingPathComponent("nested"), withIntermediateDirectories: true)
+        try rig.write("1234567890", to: "照片/nested/file.bin")
+        try rig.write("ab", to: "照片/第二个.txt")
+        try rig.write("", to: "hold-folder")
+        try rig.write("5", to: "received-bytes")
+        browser.upload([rig.folder.appendingPathComponent("first.txt"), folder])
+        for _ in 0..<150 where browser.uploadProgress?.bytesSent != 9 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(browser.busy)
+        XCTAssertEqual(browser.uploadProgress?.totalBytes, 16)
+        XCTAssertEqual(browser.uploadProgress?.bytesSent, 9)
+        XCTAssertTrue(browser.progress.contains("2/2"))
+        try rig.write("3", to: "received-bytes")
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertEqual(browser.uploadProgress?.bytesSent, 9)
+        try rig.write("30", to: "received-bytes")
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertEqual(browser.uploadProgress?.bytesSent, 9)
+        try fm.removeItem(at: rig.folder.appendingPathComponent("hold-folder"))
+        await browser.task?.value
+        XCTAssertFalse(browser.failed, browser.status)
+        XCTAssertNil(browser.uploadProgress)
+        XCTAssertTrue(browser.status.contains("已上传 2 项"))
+    }
+
+    @MainActor
+    func testEmptyUploadDoesNotPollForProgressOrDivideByZero() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let phone = try await client(rig)
+        try rig.write("", to: "empty.txt")
+        var result: UploadProgress?
+        try await phone.upload([rig.folder.appendingPathComponent("empty.txt")], into: .root) { result = $0 }
+        XCTAssertEqual(result?.totalBytes, 0)
+        XCTAssertEqual(result?.fraction, 0)
+        XCTAssertFalse(try rig.trace().contains("stat -c %s"))
+    }
+
+    @MainActor
+    func testUploadShowsLargeFileProgressAndClearsItUponCancellation() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let browser = PhoneBrowser()
+        let phone = try await client(rig)
+        browser.attach(phone, load: false)
+        try rig.write("", to: "listing")
+        try rig.write("", to: "hold")
+        try rig.write("2500000000", to: "received-bytes")
+        let source = rig.folder.appendingPathComponent("hold")
+        let file = try FileHandle(forWritingTo: source)
+        try file.truncate(atOffset: 5_000_000_000)
+        try file.close()
+        browser.upload([source])
+        for _ in 0..<150 where browser.uploadProgress?.bytesSent != 2_500_000_000 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(browser.uploadProgress?.fraction, 0.5)
+        XCTAssertTrue(browser.cancellable)
+        browser.cancel()
+        await browser.task?.value
+        await browser.task?.value
+        XCTAssertFalse(browser.busy)
+        XCTAssertNil(browser.uploadProgress)
+        XCTAssertTrue(browser.status.contains("取消"))
+        XCTAssertTrue(try rig.trace().contains("rm -r '/sdcard/.mirrordesk-"))
+    }
+
+    @MainActor
     func testChangedTransportStopsMutationAndRefresh() async throws {
         let rig = try TestRig()
         defer { rig.clean() }

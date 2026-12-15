@@ -237,9 +237,25 @@ struct PhoneFilesView: View {
     private var footer: some View {
         HStack(spacing: 9) {
             if files.busy {
-                ProgressView().controlSize(.small)
-                Text(files.progress).lineLimit(1).truncationMode(.middle)
-                Spacer()
+                if let upload = files.uploadProgress, upload.totalBytes > 0 {
+                    VStack(spacing: 5) {
+                        HStack(spacing: 10) {
+                            Text(files.progress).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            Text("\(byteLabel(upload.bytesSent)) / \(byteLabel(upload.totalBytes))")
+                                .monospacedDigit().fixedSize()
+                            Text("\(Int(upload.fraction * 100))%")
+                                .monospacedDigit().fontWeight(.semibold).foregroundStyle(Ink.accent)
+                                .frame(width: 36, alignment: .trailing)
+                        }
+                        ProgressView(value: upload.fraction).progressViewStyle(.linear)
+                            .accessibilityLabel("上传进度")
+                    }
+                } else {
+                    ProgressView().controlSize(.small)
+                    Text(files.progress).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                }
                 if files.cancellable { Button("取消") { files.cancel() } }
             } else {
                 if !files.status.isEmpty {
@@ -256,6 +272,10 @@ struct PhoneFilesView: View {
             }
         }.font(.caption).foregroundStyle(Ink.secondary)
             .padding(.horizontal, 14).padding(.vertical, 10).frame(minHeight: 40)
+    }
+
+    private func byteLabel(_ bytes: Int64) -> String {
+        bytes == 0 ? "0 B" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private func pickFiles(apk: Bool) {

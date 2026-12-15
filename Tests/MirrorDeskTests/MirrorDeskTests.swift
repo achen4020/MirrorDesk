@@ -818,9 +818,14 @@ struct TestRig {
             case "$5" in
               *"find . -mindepth"*) cat listing ;;
               *"pm install"*) cat install-result ;;
+              *"stat -c %s "*"/payload'"*|*"find "*"/payload'"*) cat received-bytes ;;
             esac ;;
           install) cat install-result ;;
-          push) if [ -f hold ]; then exec /bin/sleep 20; fi ;;
+          push)
+            if [ -f hold ]; then exec /bin/sleep 20; fi
+            if [ -f hold-folder ] && [ -d "$4" ]; then
+                while [ -f hold-folder ]; do sleep 0.03; done
+            fi ;;
           pull)
             printf 'payload' > "$5"
             if [ -f fail-pull ]; then exit 12; fi ;;

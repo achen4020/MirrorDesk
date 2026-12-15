@@ -81,6 +81,17 @@ struct PhoneDocument {
     let digest: String
 }
 
+struct UploadProgress: Equatable {
+    let itemIndex: Int
+    let bytesSent: Int64
+    let totalBytes: Int64
+
+    var fraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1, Double(bytesSent) / Double(totalBytes))
+    }
+}
+
 struct AndroidFiles: Equatable {
     let tools: Toolchain
     let device: AndroidDevice
@@ -160,39 +171,103 @@ struct AndroidFiles: Equatable {
         try await shell(try item.check() + "\n" + remove + item.location.quoted, "删除", timeout: 300)
     }
 
-    private func checkLocalItem(_ url: URL) throws {
+    private func uploadSize(_ url: URL) throws -> Int64 {
         guard url.isFileURL else { throw DeskError("请从 Mac 选择文件。") }
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
-        func isFolder(_ file: URL) throws -> Bool {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+        func fileSize(_ file: URL) throws -> Int64? {
             let info = try file.resourceValues(forKeys: keys)
-            guard info.isSymbolicLink != true, info.isRegularFile == true || info.isDirectory == true else {
+            if info.isDirectory == true, info.isSymbolicLink != true { return nil }
+            guard info.isSymbolicLink != true, info.isRegularFile == true, let size = info.fileSize else {
                 throw DeskError("仅支持普通文件和文件夹，请移除链接或特殊文件「\(file.lastPathComponent)」。")
             }
-            return info.isDirectory == true
+            return Int64(size)
         }
-        guard try isFolder(url) else { return }
+        if let size = try fileSize(url) { return size }
+        var total: Int64 = 0
         var failure: Error?
         guard let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys),
             errorHandler: { _, error in failure = error; return false }) else { throw DeskError("无法读取 Mac 文件夹。") }
         for case let file as URL in files {
             try Task.checkCancellation()
-            _ = try isFolder(file)
+            total += try fileSize(file) ?? 0
         }
         if let failure { throw failure }
+        return total
     }
 
     func upload(_ url: URL, into folder: PhonePath) async throws {
-        try checkLocalItem(url)
-        try await publish(url, to: folder.child(url.lastPathComponent), replacing: nil)
+        try await upload([url], into: folder, progress: nil)
     }
 
-    private func publish(_ local: URL, to destination: PhonePath, replacing document: PhoneDocument?) async throws {
+    func upload(_ urls: [URL], into folder: PhonePath,
+                progress: (@MainActor @Sendable (UploadProgress) -> Void)?) async throws {
+        let sizes = try urls.map { url in
+            try Task.checkCancellation()
+            return try uploadSize(url)
+        }
+        let total = sizes.reduce(0, +)
+        var completed: Int64 = 0
+        for (index, url) in urls.enumerated() {
+            try Task.checkCancellation()
+            let base = completed
+            let size = sizes[index]
+            let report: @MainActor @Sendable (Int64) -> Void = { bytes in
+                // Only count the whole item once the staging file has been committed.
+                guard !Task.isCancelled, bytes == 0 || bytes < size else { return }
+                progress?(UploadProgress(itemIndex: index, bytesSent: base + bytes, totalBytes: total))
+            }
+            await report(0)
+            do {
+                // Recheck later selections after waiting for the preceding transfers.
+                if index > 0, try uploadSize(url) != size { throw DeskError("文件大小已变化，请重新选择。") }
+                try await publish(url, to: folder.child(url.lastPathComponent), replacing: nil,
+                                  progress: progress == nil || size == 0 ? nil : report)
+            } catch {
+                try Task.checkCancellation()
+                throw DeskError("已上传 \(index)/\(urls.count) 项。「\(url.lastPathComponent)」\(error.localizedDescription)")
+            }
+            try Task.checkCancellation()
+            completed += size
+            await progress?(UploadProgress(itemIndex: index, bytesSent: completed, totalBytes: total))
+        }
+    }
+
+    // Redirected adb push output may stay silent until exit. Read only this
+    // job's staging payload, excluding directory metadata from the byte count.
+    private func observeUpload(_ payload: PhonePath, progress: (@MainActor @Sendable (Int64) -> Void)?) async {
+        guard let progress else { return }
+        let command = """
+        if [ -f \(payload.quoted) ]; then
+            stat -c %s \(payload.quoted)
+        elif [ -d \(payload.quoted) ]; then
+            find \(payload.quoted) -type f -exec stat -c %s {} + | awk '{n+=$1} END {printf "%.0f", n}'
+        fi
+        """
+        var last: Int64 = 0
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: .milliseconds(300)) }
+            catch { return }
+            guard let reply = try? await shell(command, "读取上传进度", timeout: 4),
+                  let bytes = Int64(reply), bytes > last else { continue }
+            last = bytes
+            await progress(bytes)
+        }
+    }
+
+    private func push(_ local: URL, to payload: PhonePath, progress: (@MainActor @Sendable (Int64) -> Void)?) async throws {
+        // Keep the observer inside the push lifetime, including on failure or cancellation.
+        async let _: Void = observeUpload(payload, progress: progress)
+        _ = try await run(["push", local.path, payload.path], "上传到手机", timeout: 3600)
+    }
+
+    private func publish(_ local: URL, to destination: PhonePath, replacing document: PhoneDocument?,
+                         progress: (@MainActor @Sendable (Int64) -> Void)? = nil) async throws {
         let stage = try destination.parent.child(".mirrordesk-" + UUID().uuidString)
         let payload = try stage.child("payload")
         let preflight = document == nil ? requireAvailable(destination) : ""
         try await shell(destination.parent.check + "\n" + preflight + "\nmkdir " + stage.quoted, "准备上传")
         do {
-            _ = try await run(["push", local.path, payload.path], "上传到手机", timeout: 3600)
+            try await push(local, to: payload, progress: progress)
             try Task.checkCancellation()
             let commit: String
             if let document {
