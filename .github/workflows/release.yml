@@ -44,7 +44,7 @@ jobs:
           MIRRORDESK_SIGN_IDENTITY: "-"
         run: |
           ./scripts/build.sh
-          lipo -verify_arch arm64 "build/映台.app/Contents/MacOS/MirrorDesk"
+          lipo "build/映台.app/Contents/MacOS/MirrorDesk" -verify_arch arm64
           codesign --verify --strict "build/映台.app"
 
       - name: Package and verify the release ZIP
