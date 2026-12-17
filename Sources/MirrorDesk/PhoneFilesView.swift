@@ -17,7 +17,7 @@ struct PhoneFilesView: View {
                     Button { pickFiles(apk: true) } label: {
                         Label("安装 APK", systemImage: "shippingbox")
                     }
-                    .buttonStyle(.borderedProminent).disabled(files.busy)
+                    .buttonStyle(PillButton(primary: true)).disabled(files.busy)
                     .help("从 Mac 选择 APK 并安装到当前设备")
                 }
             }
@@ -25,17 +25,15 @@ struct PhoneFilesView: View {
                 placeholder
             } else {
                 VStack(spacing: 0) {
-                    navigation.padding(12)
-                    Divider()
-                    actions.padding(.horizontal, 12).padding(.vertical, 9)
-                    Divider()
+                    navigation.padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 11)
+                    actions.padding(.horizontal, 16).padding(.bottom, 10)
                     table
-                    Divider()
+                    Hairline()
                     footer
                 }
-                .background(Ink.surface, in: RoundedRectangle(cornerRadius: 12))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(files.dragging ? Ink.accent : Ink.line, lineWidth: files.dragging ? 2 : 1))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .card()
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(files.dragging ? Ink.accent : Color.clear, lineWidth: 2))
                 .dropDestination(for: URL.self) { urls, _ in
                     guard !files.busy, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
                     files.upload(urls)
@@ -43,7 +41,8 @@ struct PhoneFilesView: View {
                 } isTargeted: { files.dragging = $0 }
             }
         }
-        .padding(24)
+        .buttonStyle(PillButton())
+        .padding(.horizontal, 26).padding(.top, 8).padding(.bottom, 24)
         .onAppear { files.attach(model.fileConnection, load: true) }
         .onDisappear { files.preview = nil }
         .quickLookPreview($files.preview)
@@ -77,16 +76,16 @@ struct PhoneFilesView: View {
                     .disabled(model.wifiBusy || model.scanning || model.tools.adb == nil)
                 Button(model.tools.adb == nil ? "设置 ADB" : "无线连接") {
                     model.page = model.tools.adb == nil ? .tools : .wireless
-                }.buttonStyle(.borderedProminent)
+                }.buttonStyle(PillButton(primary: true))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Ink.surface, in: RoundedRectangle(cornerRadius: 12))
+        .card()
     }
 
     private var navigation: some View {
         HStack(spacing: 10) {
-            Button { files.open(files.folder.parent) } label: { Image(systemName: "chevron.left") }
+            Button { files.open(files.folder.parent) } label: { Label("返回上一级", systemImage: "chevron.left") }.buttonStyle(RoundButton())
                 .disabled(files.folder == .root).help("返回上一级")
             Menu {
                 Button("手机存储") { files.open(.root) }
@@ -97,9 +96,9 @@ struct PhoneFilesView: View {
                     }
                 }
             } label: {
-                Label("前往", systemImage: "folder")
-            }.fixedSize()
-            Button("手机存储") { files.open(.root) }.buttonStyle(.link).fixedSize()
+                PillLabel(title: "前往", symbol: "folder")
+            }.plainMenu().fixedSize()
+            Button("手机存储") { files.open(.root) }.buttonStyle(.plain).foregroundStyle(Ink.secondary).fixedSize()
             if files.folder != .root {
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Ink.secondary)
                 Menu {
@@ -110,8 +109,8 @@ struct PhoneFilesView: View {
                         }
                     }
                 } label: {
-                    Text(files.folder.name).lineLimit(1).truncationMode(.middle)
-                }.menuStyle(.borderlessButton).help(files.folder.path)
+                    Text(files.folder.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                }.plainMenu().help(files.folder.path)
             }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
@@ -121,10 +120,10 @@ struct PhoneFilesView: View {
                     Button { files.query = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).foregroundStyle(Ink.secondary)
                 }
-            }.padding(.horizontal, 8).padding(.vertical, 5)
-                .background(Ink.canvas, in: RoundedRectangle(cornerRadius: 6))
+            }.font(.system(size: 12.5)).padding(.horizontal, 12).frame(height: 31)
+                .background(Ink.surface.opacity(0.45), in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
                 .frame(minWidth: 116, idealWidth: 156, maxWidth: 188)
-            Button { files.open(files.folder) } label: { Image(systemName: "arrow.clockwise") }
+            Button { files.open(files.folder) } label: { Label("刷新当前文件夹", systemImage: "arrow.clockwise") }.buttonStyle(RoundButton())
                 .help("刷新当前文件夹（⌘R）")
         }
         .disabled(files.busy)
@@ -135,7 +134,7 @@ struct PhoneFilesView: View {
             Menu {
                 Button("新建文件夹") { files.editor = .folder }
                 Button("新建文本文件") { files.editor = .text }
-            } label: { Label("新建", systemImage: "plus") }.fixedSize()
+            } label: { PillLabel(title: "新建", symbol: "plus") }.plainMenu().fixedSize()
             Button { pickFiles(apk: false) } label: {
                 Label("上传", systemImage: "arrow.up.to.line")
             }.help("从 Mac 上传文件或文件夹，也可从 Finder 拖入")
@@ -145,14 +144,14 @@ struct PhoneFilesView: View {
             Spacer(minLength: 0)
             Button {
                 if let item = files.selected.first { files.editor = .rename(item) }
-            } label: { Image(systemName: "pencil") }.disabled(files.selection.count != 1).help("重命名")
-            Button { files.deleting = files.selected } label: { Image(systemName: "trash") }
+            } label: { Label("重命名", systemImage: "pencil") }.buttonStyle(RoundButton()).disabled(files.selection.count != 1).help("重命名")
+            Button { files.deleting = files.selected } label: { Label("从手机删除", systemImage: "trash") }.buttonStyle(RoundButton())
                 .disabled(files.selection.isEmpty).help("从手机删除")
             Menu {
                 Picker("排序", selection: $files.order) {
                     ForEach(FileOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
-            } label: { Image(systemName: "arrow.up.arrow.down") }.fixedSize().help("排序")
+            } label: { PillLabel(title: files.order.rawValue, symbol: "arrow.up.arrow.down") }.plainMenu().fixedSize().help("排序")
         }
         .disabled(files.busy)
     }
@@ -162,16 +161,16 @@ struct PhoneFilesView: View {
         return Table(entries, selection: $files.selection) {
             TableColumn("名称") { file in
                 HStack(spacing: 8) {
-                    Image(systemName: symbol(file)).foregroundStyle(file.isFolder || file.isAPK ? Ink.accent : Ink.secondary)
+                    Image(systemName: symbol(file)).foregroundStyle(file.isFolder ? Ink.accent : file.isAPK ? Ink.spot : Ink.secondary)
                         .font(.system(size: 15)).frame(width: 20)
-                    Text(file.id).lineLimit(1).truncationMode(.middle).help(file.id)
+                    Text(file.id).foregroundStyle(Color.primary).lineLimit(1).truncationMode(.middle).help(file.id)
                     if file.isAPK {
                         Spacer(minLength: 4)
                         Button("安装") { files.install(file) }.buttonStyle(.borderless)
                             .help("安装到当前设备").disabled(files.busy)
                     }
                 }.padding(.vertical, 4)
-            }.width(min: 160, ideal: 320)
+            }.width(min: 160, ideal: 220)
             TableColumn("大小") { file in
                 Text(file.isFolder ? "—" : ByteCountFormatter.string(fromByteCount: file.bytes, countStyle: .file))
                     .foregroundStyle(Ink.secondary).lineLimit(1)
@@ -181,7 +180,7 @@ struct PhoneFilesView: View {
                     .font(.caption).foregroundStyle(Ink.secondary).lineLimit(1)
             }.width(min: 128, ideal: 145, max: 170)
         }
-        .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .tableStyle(.inset(alternatesRowBackgrounds: false)).scrollContentBackground(.hidden)
         .contextMenu(forSelectionType: String.self) { ids in
             let targets = entries.filter { ids.contains($0.id) }
             if !targets.isEmpty {
@@ -248,7 +247,7 @@ struct PhoneFilesView: View {
                                 .monospacedDigit().fontWeight(.semibold).foregroundStyle(Ink.accent)
                                 .frame(width: 36, alignment: .trailing)
                         }
-                        ProgressView(value: upload.fraction).progressViewStyle(.linear)
+                        ProgressView(value: upload.fraction).progressViewStyle(.linear).tint(Ink.accent)
                             .accessibilityLabel("上传进度")
                     }
                 } else {
@@ -260,7 +259,7 @@ struct PhoneFilesView: View {
             } else {
                 if !files.status.isEmpty {
                     Image(systemName: files.failed ? "exclamationmark.circle" : "checkmark.circle")
-                        .foregroundStyle(files.failed ? Color.orange : Ink.accent)
+                        .foregroundStyle(files.failed ? Ink.warning : Ink.accent)
                     Text(files.status).lineLimit(3).textSelection(.enabled).help(files.status)
                 }
                 if !files.downloaded.isEmpty {
@@ -326,26 +325,28 @@ private struct PhoneEditorSheet: View {
             if case .edit = form {
                 Text(draft.name).lineLimit(1).truncationMode(.middle)
             } else {
-                TextField("名称", text: $draft.name).textFieldStyle(.roundedBorder)
+                TextField("名称", text: $draft.name).inputBox()
             }
             if form.editsText {
                 TextEditor(text: $draft.text)
                     .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 245)
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Ink.line))
+                    .scrollContentBackground(.hidden).padding(8).frame(minHeight: 245)
+                    .background(Ink.surface, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
             }
-            if files.failed { Text(files.status).foregroundStyle(.orange).lineLimit(3).textSelection(.enabled) }
+            if files.failed { Text(files.status).foregroundStyle(Ink.warning).lineLimit(3).textSelection(.enabled) }
             HStack {
                 if files.busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("取消") { files.editor = nil }.keyboardShortcut(.cancelAction)
                 Button("保存") { files.save(form, name: draft.name, text: draft.text) }
-                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(PillButton(primary: true)).keyboardShortcut(.defaultAction)
                     .disabled(draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .disabled(files.busy)
         .interactiveDismissDisabled(files.busy)
-        .padding(22).frame(width: form.editsText ? 520 : 350)
+        .buttonStyle(PillButton()).foregroundStyle(Ink.text).tint(Ink.accent)
+        .padding(22).frame(width: form.editsText ? 520 : 350).background(Ink.canvas)
     }
 }

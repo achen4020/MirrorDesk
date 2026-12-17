@@ -8,13 +8,12 @@ struct WirelessView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 SectionTitle(title: "无线连接")
-                Picker("连接方式", selection: $model.wifiMethod) {
-                    ForEach(WirelessMethod.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented).disabled(model.wifiBusy)
+                PillPicker(values: WirelessMethod.allCases, selection: $model.wifiMethod) { $0.rawValue }
+                    .disabled(model.wifiBusy)
                 Panel {
                     Subhead(title: formTitle)
                     Text(instructions).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
-                    Divider()
+                    Hairline()
                     if model.wifiMethod == .usb {
                         HStack {
                             Text("USB 设备").frame(width: 82, alignment: .leading)
@@ -28,7 +27,7 @@ struct WirelessView: View {
                             field("配对端口", placeholder: "配对弹窗中的端口", text: $model.pairPort)
                             HStack {
                                 Text("配对码").frame(width: 82, alignment: .leading)
-                                SecureField("6 位数字", text: $model.pairCode).textFieldStyle(.roundedBorder).frame(maxWidth: 230)
+                                SecureField("6 位数字", text: $model.pairCode).inputBox().frame(maxWidth: 230)
                                     .onSubmit { submitWireless() }
                             }
                         } else {
@@ -37,7 +36,7 @@ struct WirelessView: View {
                     }
                     HStack(spacing: 10) {
                         Button(actionTitle) { submitWireless() }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(PillButton(primary: true))
                             .disabled(!canSubmitWireless)
                         if model.tools.adb == nil {
                             Button("设置 ADB") { model.page = .tools }
@@ -49,16 +48,16 @@ struct WirelessView: View {
                 if !model.wifiMessage.isEmpty {
                     HStack(alignment: .top, spacing: 9) {
                         if model.wifiBusy { ProgressView().controlSize(.small) }
-                        else { Image(systemName: model.wifiError ? "exclamationmark.circle" : "checkmark.circle").foregroundStyle(model.wifiError ? Color.orange : Ink.accent) }
+                        else { Image(systemName: model.wifiError ? "exclamationmark.circle" : "checkmark.circle").foregroundStyle(model.wifiError ? Ink.warning : Ink.accent) }
                         Text(model.wifiMessage).font(.callout).textSelection(.enabled)
                         Spacer()
                     }.padding(.horizontal, 3)
-                    WirelessRemedyButton(model: model)
+                    WirelessRemedyButton(model: model).buttonStyle(PillButton())
                 }
                 HStack {
                     Subhead(title: "已连接的无线设备")
                     Spacer()
-                    Button { Task { await model.scan(manual: true) } } label: { Label("刷新", systemImage: "arrow.clockwise") }
+                    Button { Task { await model.scan(manual: true) } } label: { Label("刷新", systemImage: "arrow.clockwise") }.buttonStyle(RoundButton())
                         .disabled(model.scanning || model.wifiBusy || model.tools.adb == nil)
                 }
                 Panel {
@@ -80,7 +79,8 @@ struct WirelessView: View {
                         }
                     }
                 }
-            }.padding(24).frame(maxWidth: 950).frame(maxWidth: .infinity)
+            }.buttonStyle(PillButton()).padding(.horizontal, 26).padding(.top, 8).padding(.bottom, 24)
+                .frame(maxWidth: 1180).frame(maxWidth: .infinity)
         }
     }
     private var formTitle: String {
@@ -116,7 +116,7 @@ struct WirelessView: View {
         HStack {
             Text(title).frame(width: 82, alignment: .leading)
             TextField(placeholder, text: text).accessibilityLabel(title)
-                .textFieldStyle(.roundedBorder).frame(maxWidth: 230)
+                .inputBox().frame(maxWidth: 230)
                 .onSubmit { submitWireless() }
         }
     }
@@ -135,10 +135,10 @@ struct ToolsView: View {
                 Panel {
                     Subhead(title: "投屏引擎")
                     tool("scrcpy", path: model.tools.scrcpy, hint: "负责画面、键鼠控制和录屏")
-                    Divider()
+                    Hairline()
                     tool("adb", path: model.tools.adb, hint: "负责授权、设备识别和无线连接")
                     if !model.engineCompatible {
-                        Text("当前 scrcpy 无法运行或版本过低。请安装官方工具包，或选择 3.0 以上版本。").foregroundStyle(.orange)
+                        Text("当前 scrcpy 无法运行或版本过低。请安装官方工具包，或选择 3.0 以上版本。").foregroundStyle(Ink.warning)
                     }
                 }
                 Panel {
@@ -147,7 +147,7 @@ struct ToolsView: View {
                         .foregroundStyle(Ink.secondary)
                     HStack {
                         Button(model.engineReady ? "安装官方版本" : "安装官方工具") { Task { await model.install() } }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(PillButton(primary: true))
                         Button("导入官方压缩包…") {
                             let picker = NSOpenPanel()
                             picker.title = "选择 " + EngineInstall.stem + ".tar.gz"
@@ -174,14 +174,15 @@ struct ToolsView: View {
                         Button("恢复自动查找") { Task { await model.setToolFolder(nil) } }
                     }.disabled(locked)
                 }
-            }.padding(24).frame(maxWidth: 950).frame(maxWidth: .infinity)
+            }.buttonStyle(PillButton()).padding(.horizontal, 26).padding(.top, 8).padding(.bottom, 24)
+                .frame(maxWidth: 1180).frame(maxWidth: .infinity)
         }
     }
     private var locked: Bool { model.active || model.wifiBusy || model.scanning || !model.installProgress.isEmpty }
     private func tool(_ name: String, path: URL?, hint: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: path == nil ? "circle.dashed" : "checkmark.circle")
-                .foregroundStyle(path == nil ? Color.orange : Ink.accent)
+                .foregroundStyle(path == nil ? Ink.warning : Ink.accent)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(name == "adb" ? "ADB" : "scrcpy").font(.body.weight(.semibold))
@@ -226,22 +227,18 @@ struct LogView: View {
                         ForEach(model.logs) { row in
                             HStack(alignment: .top, spacing: 9) {
                                 Text(Self.time.string(from: row.date)).foregroundStyle(Ink.secondary)
-                                Text(row.level.rawValue).foregroundStyle(color(row.level))
+                                Text(row.level.rawValue).foregroundStyle(row.level.color)
                                 Text(row.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                             }.id(row.id)
                         }
                     }.font(.system(size: 11, design: .monospaced)).padding(15).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .background(Ink.surface, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                .card()
                 .onChange(of: model.logs.last?.id) { id in if model.followLogs, let id { proxy.scrollTo(id, anchor: .bottom) } }
                 .onAppear { if model.followLogs, let id = model.logs.last?.id { proxy.scrollTo(id, anchor: .bottom) } }
             }.contextMenu {
                 Button("查询设备信息") { Task { await model.scan(manual: true) } }
             }
-        }.padding(24)
-    }
-    private func color(_ level: LogLevel) -> Color {
-        switch level { case .info: return Ink.secondary; case .warning: return .orange; case .error: return .red; case .success: return Ink.accent }
+        }.buttonStyle(PillButton()).padding(.horizontal, 26).padding(.top, 8).padding(.bottom, 24)
     }
 }

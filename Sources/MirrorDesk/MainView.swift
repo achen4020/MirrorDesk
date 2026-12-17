@@ -6,30 +6,8 @@ struct MainView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 10) {
-                    DeskMark()
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("映台").font(.system(size: 19, weight: .bold))
-                        Text("Android 投屏").font(.system(size: 11)).foregroundStyle(Ink.secondary)
-                    }
-                }.padding(.horizontal, 9).padding(.bottom, 29)
-                railButton(.mirror, icon: "macwindow")
-                railButton(.files, icon: "folder")
-                railButton(.wireless, icon: "wifi")
-                railButton(.logs, icon: "text.alignleft")
-                Spacer()
-                railButton(.tools, icon: "slider.horizontal.3")
-                Divider().padding(.vertical, 9)
-                HStack(spacing: 7) {
-                    Circle().fill(model.engineReady ? Ink.accent : .orange).frame(width: 7, height: 7)
-                    Text(model.engineReady ? "投屏工具已就绪" : "待配置投屏工具")
-                        .font(.caption).foregroundStyle(Ink.secondary)
-                }.padding(.horizontal, 10)
-            }
-            .padding(.horizontal, 12).padding(.top, 25).padding(.bottom, 18)
-            .frame(width: 166).background(Ink.rail)
-            Rectangle().fill(Ink.line).frame(width: 1)
+            sidebar.frame(width: 188)
+            Rectangle().fill(Ink.line).frame(width: 1).ignoresSafeArea()
             Group {
                 switch model.page {
                 case .mirror: MirrorView(model: model)
@@ -41,7 +19,8 @@ struct MainView: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 765, minHeight: 500)
-        .background(Ink.canvas).tint(Ink.accent)
+        .foregroundStyle(Ink.text)
+        .background(Backdrop().ignoresSafeArea()).tint(Ink.accent)
         .onChange(of: model.fileConnection) { target in
             model.files.attach(target, load: model.page == .files)
         }
@@ -51,22 +30,53 @@ struct MainView: View {
         } message: { Text(model.notice ?? "") }
     }
 
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 9) {
+                DeskMark()
+                Text("映台").font(.system(size: 18, weight: .semibold))
+            }.padding(.leading, 10).padding(.top, 14).padding(.bottom, 20)
+            railButton(.mirror, icon: "macwindow")
+            railButton(.files, icon: "folder.fill")
+            railButton(.wireless, icon: "wifi")
+            Text("其他").font(.system(size: 11)).foregroundStyle(Ink.secondary)
+                .padding(.leading, 12).padding(.top, 16).padding(.bottom, 3)
+            railButton(.logs, icon: "text.alignleft")
+            railButton(.tools, icon: "gearshape.fill")
+            Spacer(minLength: 8)
+            HStack(spacing: 10) {
+                Image(systemName: "iphone").font(.system(size: 15)).foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(LinearGradient(colors: [Ink.waveDeep.opacity(0.75), Ink.waveDeep],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing), in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.selected == nil ? "未连接设备" : model.selectedName)
+                        .font(.system(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                    Text(model.engineReady ? "投屏工具已就绪" : "待配置投屏工具")
+                        .font(.system(size: 11)).foregroundStyle(model.engineReady ? Ink.secondary : Ink.warning).lineLimit(1)
+                }
+            }.padding(.horizontal, 6).accessibilityElement(children: .combine)
+        }.padding(.horizontal, 13).padding(.bottom, 18)
+    }
+
     private func railButton(_ page: DeskPage, icon: String) -> some View {
-        Button {
+        let current = model.page == page
+        return Button {
             model.page = page
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: icon).frame(width: 20).font(.system(size: 14, weight: .medium))
-                Text(page.rawValue).font(.system(size: 13, weight: model.page == page ? .semibold : .regular))
+                Image(systemName: icon).frame(width: 18).font(.system(size: 12.5, weight: .medium))
+                Text(page.rawValue).font(.system(size: 13, weight: current ? .medium : .regular))
                 Spacer()
-                if page == .mirror && model.active { Circle().fill(Ink.accent).frame(width: 6, height: 6) }
+                if page == .mirror && model.active { Circle().fill(Ink.spot).frame(width: 6, height: 6) }
             }
-            .padding(.horizontal, 11).frame(height: 35)
-            .foregroundStyle(model.page == page ? Ink.accent : Color.primary)
-            .background(model.page == page ? Ink.selected : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 12).frame(height: 35)
+            .foregroundStyle(current ? Ink.text : Ink.secondary)
+            .background(current ? Ink.selected : Color.clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
-        .accessibilityAddTraits(model.page == page ? .isSelected : [])
+        .accessibilityAddTraits(current ? .isSelected : [])
     }
 }
 
@@ -74,76 +84,49 @@ struct MirrorView: View {
     @ObservedObject var model: DeskModel
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 15) {
-                HStack {
-                    SectionTitle(title: "投屏控制")
-                    Spacer()
-                    Button { Task { await model.scan(manual: true) } } label: { Label("刷新设备", systemImage: "arrow.clockwise") }
-                        .disabled(model.scanning || model.wifiBusy || model.tools.adb == nil).help("刷新设备和安卓版本（⌘R）")
-                }
-                hero
-                HStack {
-                    Subhead(title: "画面参数")
-                    Spacer()
-                    if model.active { Text("结束投屏后可修改").font(.caption).foregroundStyle(Ink.secondary) }
-                }.padding(.top, 2)
-                HStack(spacing: 10) {
-                    ConfigPicker(label: "视频码率", symbol: "waveform.path", values: [2, 4, 8, 12, 16, 24, 32, 50], selection: $model.options.bitRate) { "\($0) Mbps" }
-                    ConfigPicker(label: "分辨率上限", symbol: "aspectratio", values: [0, 720, 1080, 1280, 1600, 1920, 2560], selection: $model.options.maxSize) { $0 == 0 ? "原始大小" : "长边 \($0) px" }
-                    ConfigPicker(label: "帧率上限", symbol: "speedometer", values: [15, 24, 30, 45, 60, 90, 120], selection: $model.options.fps) { "\($0) fps" }
-                }.disabled(model.active)
-                Panel {
-                    HStack {
-                        Subhead(title: "启动与控制")
-                        Spacer()
-                        Text("手机屏幕").font(.caption).foregroundStyle(Ink.secondary)
-                        Picker("启动时手机屏幕", selection: $model.options.screenOff) {
-                            Text("亮屏").tag(false)
-                            Text("息屏").tag(true)
-                        }.labelsHidden().pickerStyle(.segmented).frame(width: 116)
+        GeometryReader { area in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    // Keep the main action in view when the options move below the device card.
+                    let wide = area.size.width >= 760
+                    header(wide: wide)
+                    if wide {
+                        HStack(alignment: .top, spacing: 18) {
+                            hero.frame(maxHeight: .infinity)
+                            choices(wide: true).frame(width: 252).frame(maxHeight: .infinity)
+                        }.fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        hero
+                        choices(wide: false)
                     }
-                    Divider()
-                    HStack(spacing: 25) {
-                        VStack(spacing: 8) {
-                            ToggleRow(label: "窗口置顶", symbol: "pin", value: $model.options.onTop)
-                            ToggleRow(label: "转发手机声音", symbol: "speaker.wave.2", value: $model.options.audio)
-                                .help("需要 Android 11 或以上。Android 11 启动时请先解锁手机。")
-                        }
-                        Divider()
-                        VStack(spacing: 8) {
-                            ToggleRow(label: "全屏启动", symbol: "arrow.up.left.and.arrow.down.right", value: $model.options.fullscreen)
-                            ToggleRow(label: "优先文字输入", symbol: "keyboard", value: $model.options.preferText)
-                                .help("把字母作为文字输入。在投屏窗口用左 ⌘V 粘贴中文。")
-                        }
-                    }
-                }.disabled(model.active)
-                recording
-                Panel(padding: 13) {
-                    HStack {
-                        Label("实时日志", systemImage: "text.alignleft").font(.system(size: 12, weight: .semibold))
-                        Spacer()
-                        Button("查看全部") { model.page = .logs }.buttonStyle(.link).font(.caption)
-                    }
-                    if let entry = model.logs.last {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(entry.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute().second())
-                                .monospacedDigit()
-                            Text(entry.text).lineLimit(1).truncationMode(.tail)
-                        }.font(.caption).foregroundStyle(Ink.secondary)
-                    } else { Text("等待设备事件").font(.caption).foregroundStyle(Ink.secondary) }
-                }.contextMenu {
-                    Button("查询设备信息") { Task { await model.scan(manual: true) } }
+                    recentLogs
                 }
-                if let saved = model.lastRecording {
-                    Button { NSWorkspace.shared.activateFileViewerSelecting([saved]) } label: {
-                        Label("在 Finder 中显示上次录屏", systemImage: "folder")
-                    }.buttonStyle(.link)
-                }
+                .padding(.horizontal, 26).padding(.top, 8).padding(.bottom, 24)
+                .frame(maxWidth: 1180).frame(maxWidth: .infinity)
             }
-            .padding(24).frame(maxWidth: 1050)
-            .frame(maxWidth: .infinity)
         }
+    }
+
+    private func header(wide: Bool) -> some View {
+        HStack(spacing: 10) {
+            SectionTitle(title: "投屏控制")
+            Spacer()
+            if !model.devices.isEmpty {
+                DeviceMenu(model: model, title: deviceTitle)
+            } else {
+                Button(model.scanError.isEmpty ? "无线连接" : "查看日志") { model.page = model.scanError.isEmpty ? .wireless : .logs }
+                    .buttonStyle(PillButton())
+            }
+            Button { Task { await model.scan(manual: true) } } label: { Label("刷新设备", systemImage: "arrow.clockwise") }
+                .buttonStyle(RoundButton())
+                .disabled(model.scanning || model.wifiBusy || model.tools.adb == nil).help("刷新设备和安卓版本（⌘R）")
+            if !wide { primaryButton(wide: false).fixedSize() }
+        }
+    }
+
+    private var deviceTitle: String {
+        guard let device = model.selected else { return "选择设备" }
+        return model.selectedName + " · " + device.kind.rawValue
     }
 
     private var heroTitle: String {
@@ -173,53 +156,84 @@ struct MirrorView: View {
     }
 
     private var hero: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 7) {
-                    Circle().fill(model.selected?.ready == true || model.active ? Color(red: 0.70, green: 0.96, blue: 0.69) : .white.opacity(0.5))
-                        .frame(width: 7, height: 7)
-                    Text(model.active ? model.phase.label : model.selected?.stateName ?? "当前设备")
-                        .font(.system(size: 11, weight: .semibold))
-                }.foregroundStyle(.white.opacity(0.77))
-                Text(heroTitle).font(.system(size: 25, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-                Text(heroDetail).foregroundStyle(.white.opacity(0.83)).font(.system(size: 12))
-                    .lineLimit(3).textSelection(.enabled)
-                HStack(spacing: 12) {
-                    Button {
-                        if model.active { model.stopMirror() }
-                        else if !model.engineReady { model.page = .tools }
-                        else if offersReconnect { Task { await model.reconnectWireless() } }
-                        else { model.startMirror() }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: model.active ? "stop.fill" : offersReconnect ? "arrow.clockwise" : model.engineReady ? "play.fill" : "arrow.down.circle")
-                            Text(primaryTitle)
-                        }
-                        .font(.system(size: 12, weight: .semibold)).padding(.horizontal, 13).padding(.vertical, 7)
-                        .foregroundStyle(Color(red: 0.07, green: 0.22, blue: 0.16))
-                        .background(Color(red: 0.79, green: 0.93, blue: 0.70), in: RoundedRectangle(cornerRadius: 7))
-                        .opacity(primaryDisabled ? 0.56 : 1)
-                    }.buttonStyle(.plain).disabled(primaryDisabled)
-                    if model.networkRemedy != nil {
-                        WirelessRemedyButton(model: model).buttonStyle(.bordered).colorScheme(.dark)
-                    }
-                    if !model.devices.isEmpty {
-                        DeviceMenu(model: model, title: "选择设备").colorScheme(.dark)
-                    } else {
-                        Button(model.scanError.isEmpty ? "无线连接" : "查看日志") { model.page = model.scanError.isEmpty ? .wireless : .logs }
-                            .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundStyle(.white)
-                    }
-                }.padding(.top, 4)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Subhead(title: "当前设备")
+                Spacer()
+                Circle().fill(model.selected?.ready == true || model.active ? Ink.accent : Ink.secondary)
+                    .frame(width: 7, height: 7)
+                Text(model.active ? model.phase.label : model.selected?.stateName ?? "未连接")
+                    .font(.system(size: 12)).foregroundStyle(Ink.secondary)
             }
-            Spacer(minLength: 0)
-            DeviceArt().frame(width: 135, height: 94)
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(heroTitle).font(.system(size: 27, weight: .medium)).lineLimit(2).minimumScaleFactor(0.75)
+                    Text(heroDetail).font(.system(size: 12)).foregroundStyle(Ink.secondary)
+                        .lineLimit(5).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    if model.networkRemedy != nil {
+                        WirelessRemedyButton(model: model).buttonStyle(PillButton()).padding(.top, 4)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                DeviceArt().padding(.top, 8)
+            }.padding(.top, 16)
+            Spacer(minLength: 26)
+            HStack(spacing: 0) {
+                StatPicker(label: "视频码率", symbol: "waveform.path", values: [2, 4, 8, 12, 16, 24, 32, 50],
+                           selection: $model.options.bitRate) { ("\($0)", "Mbps") }
+                Rectangle().fill(Ink.line).frame(width: 1, height: 42)
+                StatPicker(label: "分辨率上限", symbol: "aspectratio", values: [0, 720, 1080, 1280, 1600, 1920, 2560],
+                           selection: $model.options.maxSize) { $0 == 0 ? ("原始", "大小") : ("\($0)", "px 长边") }
+                Rectangle().fill(Ink.line).frame(width: 1, height: 42)
+                StatPicker(label: "帧率上限", symbol: "speedometer", values: [15, 24, 30, 45, 60, 90, 120],
+                           selection: $model.options.fps) { ("\($0)", "fps") }
+            }
+            .background(Ink.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .disabled(model.active)
         }
-        .padding(.horizontal, 22).padding(.vertical, 17)
-        .foregroundStyle(.white)
-        .frame(maxWidth: .infinity, minHeight: 151, alignment: .leading)
-        .background(LinearGradient(colors: [Color(red: 0.065, green: 0.20, blue: 0.19),
-                                            Color(red: 0.14, green: 0.33, blue: 0.27)],
-                                   startPoint: .leading, endPoint: .trailing), in: RoundedRectangle(cornerRadius: 14))
+        .padding(20).frame(minHeight: 360)
+        .background(alignment: .bottom) { WaveArt().frame(height: 190).padding(.bottom, 56) }
+        .background(alignment: .bottom) { Ink.waveDeep.opacity(0.1).frame(height: 56) }
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .card()
+    }
+
+    private func primaryButton(wide: Bool) -> some View {
+        Button {
+            if model.active { model.stopMirror() }
+            else if !model.engineReady { model.page = .tools }
+            else if offersReconnect { Task { await model.reconnectWireless() } }
+            else { model.startMirror() }
+        } label: {
+            Label(primaryTitle, systemImage: model.active ? "stop.fill" : offersReconnect ? "arrow.clockwise" : model.engineReady ? "play.fill" : "arrow.down.circle")
+        }.buttonStyle(PillButton(primary: true, wide: wide)).disabled(primaryDisabled)
+    }
+
+    private func choices(wide: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Subhead(title: "投屏选项")
+                Spacer()
+                if model.active { Text("结束后可修改").font(.caption).foregroundStyle(Ink.secondary) }
+            }.padding(.bottom, 8)
+            Group {
+                ToggleRow(label: "息屏投屏", value: $model.options.screenOff)
+                    .help("投屏时熄灭手机屏幕，Mac 继续显示画面。")
+                Hairline()
+                ToggleRow(label: "窗口置顶", value: $model.options.onTop)
+                Hairline()
+                ToggleRow(label: "全屏启动", value: $model.options.fullscreen)
+                Hairline()
+                ToggleRow(label: "转发手机声音", value: $model.options.audio)
+                    .help("需要 Android 11 或以上。Android 11 启动时请先解锁手机。")
+                Hairline()
+                ToggleRow(label: "优先文字输入", value: $model.options.preferText)
+                    .help("把字母作为文字输入。在投屏窗口用左 ⌘V 粘贴中文。")
+                Hairline()
+                recording
+            }.disabled(model.active)
+            if wide { Spacer(minLength: 16) }
+            if wide { primaryButton(wide: true) }
+        }.padding(20).card()
     }
 
     private var primaryDisabled: Bool {
@@ -240,31 +254,73 @@ struct MirrorView: View {
     }
 
     private var recording: some View {
-        Panel {
-            HStack {
-                Subhead(title: "会话录屏")
-                Spacer()
-                Text("投屏时录制 MP4").font(.caption).foregroundStyle(Ink.secondary)
-                Toggle("投屏时录制 MP4", isOn: $model.options.record).labelsHidden().toggleStyle(.switch).controlSize(.small)
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            ToggleRow(label: "录制 MP4", value: $model.options.record)
             if model.options.record {
-                Divider()
-                HStack {
-                    Text("录制时长")
-                    TextField("不限", text: $model.options.seconds).frame(width: 66).textFieldStyle(.roundedBorder)
-                    Text("秒，到时结束投屏和录制").font(.caption).foregroundStyle(Ink.secondary)
-                    Spacer()
-                }
-                HStack {
-                    Image(systemName: "folder").foregroundStyle(Ink.secondary)
+                HStack(spacing: 7) {
+                    Text("时长")
+                    TextField("不限", text: $model.options.seconds).inputBox().frame(width: 76)
+                        .accessibilityLabel("录制时长")
+                    Text("秒")
+                }.help("到时结束投屏和录制，留空表示不限时。")
+                HStack(spacing: 7) {
                     Text((model.options.outputFolder.path as NSString).abbreviatingWithTildeInPath)
-                        .lineLimit(1).truncationMode(.middle).font(.caption).help(model.options.outputFolder.path)
-                    Spacer()
+                        .lineLimit(1).truncationMode(.middle).help(model.options.outputFolder.path)
+                    Spacer(minLength: 2)
                     Button("更改位置…") {
                         if let folder = chooseDirectory(title: "录屏保存位置", current: model.options.outputFolder) { model.options.folder = folder.path }
-                    }
+                    }.buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
                 }
             }
-        }.disabled(model.active)
+        }.font(model.options.record ? .system(size: 12) : .body)
+    }
+
+    private var recentLogs: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                Subhead(title: "最近日志")
+                Spacer()
+                if let saved = model.lastRecording {
+                    Button("在 Finder 中显示上次录屏") { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
+                        .foregroundStyle(Ink.accent)
+                }
+                Button { model.page = .logs } label: { Text("查看全部").underline() }.foregroundStyle(Ink.secondary)
+            }.buttonStyle(.plain).font(.system(size: 12)).padding(.bottom, 9)
+            logRow(Text("时间"), Text("级别"), Text("内容")).font(.system(size: 11.5)).foregroundStyle(Ink.secondary)
+                .padding(.bottom, 6)
+            if model.logs.isEmpty {
+                Hairline()
+                Text("等待设备事件").foregroundStyle(Ink.secondary).padding(.vertical, 10)
+            }
+            ForEach(model.logs.suffix(3).reversed()) { entry in
+                Hairline()
+                logRow(Text(entry.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits)).monospacedDigit(),
+                       Text(entry.level.rawValue).foregroundColor(entry.level.color), Text(entry.text))
+                    .padding(.vertical, 9).help(entry.text)
+            }
+        }
+        .font(.system(size: 12.5)).contentShape(Rectangle())
+        .contextMenu {
+            Button("查询设备信息") { Task { await model.scan(manual: true) } }
+        }
+    }
+
+    private func logRow(_ time: Text, _ level: Text, _ message: Text) -> some View {
+        HStack(spacing: 12) {
+            time.frame(width: 72, alignment: .leading)
+            level.frame(width: 48, alignment: .leading)
+            message.lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+extension LogLevel {
+    var color: Color {
+        switch self {
+        case .info: return Ink.secondary
+        case .success: return Ink.accent
+        case .warning: return Ink.warning
+        case .error: return Ink.spot
+        }
     }
 }

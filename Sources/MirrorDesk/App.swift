@@ -72,7 +72,8 @@ struct MirrorDeskApp: App {
                 .onAppear { delegate.model = model }
                 .task { await model.monitor() }
         }
-        .defaultSize(width: 986, height: 726)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1080, height: 720)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .appSettings) {
