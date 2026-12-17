@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import MirrorDesk
@@ -237,5 +238,90 @@ final class AndroidFilesTests: XCTestCase {
         await browser.task?.value
         XCTAssertTrue(browser.failed)
         XCTAssertFalse(try rig.trace().contains("shell -T"))
+    }
+
+    // Starts an upload that stays in adb push until "hold-folder" is removed.
+    @MainActor
+    private func quitDuringUpload(_ rig: TestRig, cancel: Bool) async throws -> (files: PhoneBrowser, prompts: () -> Int, replies: () -> Int, delegate: DeskDelegate) {
+        try rig.write("", to: "listing")
+        try rig.write("", to: "hold-folder")
+        let source = rig.folder.appendingPathComponent("照片")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        try rig.write("1234", to: "照片/a.bin")
+        let model = rig.model()
+        await model.scan()
+        model.files.attach(model.fileConnection, load: false)
+        model.files.upload([source])
+        for _ in 0..<150 {
+            if try rig.trace().contains("-t 2 push ") { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(model.files.cancellable)
+        let delegate = DeskDelegate()
+        delegate.model = model
+        var prompts = 0, replies = 0
+        delegate.shouldCancelFileJob = { _ in prompts += 1; return cancel }
+        delegate.replyToTermination = { _ in replies += 1 }
+        XCTAssertEqual(delegate.applicationShouldTerminate(.shared), .terminateLater)
+        // The delegate holds its model weakly; the returned closure keeps it alive.
+        return (model.files, { _ = model; return prompts }, { replies }, delegate)
+    }
+
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<250 where !condition() { try await Task.sleep(nanoseconds: 20_000_000) }
+    }
+
+    @MainActor
+    func testQuitCanCancelUploadAndCleansStagingBeforeExiting() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let quit = try await quitDuringUpload(rig, cancel: true)
+        try await waitUntil { quit.replies() > 0 }
+        XCTAssertEqual(quit.replies(), 1)
+        XCTAssertEqual(quit.prompts(), 1)
+        XCTAssertFalse(quit.files.busy)
+        let trace = try rig.trace()
+        XCTAssertTrue(trace.contains("rm -r '/sdcard/.mirrordesk-"))
+        XCTAssertFalse(trace.contains("mv -nT"))
+    }
+
+    @MainActor
+    func testQuitCanWaitForUploadToFinish() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let quit = try await quitDuringUpload(rig, cancel: false)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(quit.replies(), 0)
+        XCTAssertTrue(quit.files.busy)
+        try FileManager.default.removeItem(at: rig.folder.appendingPathComponent("hold-folder"))
+        try await waitUntil { quit.replies() > 0 }
+        XCTAssertEqual(quit.replies(), 1)
+        XCTAssertEqual(quit.prompts(), 1)
+        XCTAssertFalse(quit.files.failed, quit.files.status)
+        XCTAssertTrue(try rig.trace().contains("mv -nT"))
+    }
+
+    @MainActor
+    func testQuitWaitsForUncancellableJobWithoutPrompting() async throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        try rig.write("Success\n", to: "install-result")
+        let apk = rig.folder.appendingPathComponent("app.apk")
+        try Data().write(to: apk)
+        let model = rig.model()
+        await model.scan()
+        model.files.attach(model.fileConnection, load: false)
+        model.files.install(apk)
+        let delegate = DeskDelegate()
+        delegate.model = model
+        var prompts = 0, replies = 0
+        delegate.shouldCancelFileJob = { _ in prompts += 1; return true }
+        delegate.replyToTermination = { _ in replies += 1 }
+        XCTAssertEqual(delegate.applicationShouldTerminate(.shared), .terminateLater)
+        try await waitUntil { replies > 0 }
+        XCTAssertEqual(replies, 1)
+        XCTAssertEqual(prompts, 0)
+        XCTAssertTrue(model.files.status.contains("已安装"), model.files.status)
     }
 }

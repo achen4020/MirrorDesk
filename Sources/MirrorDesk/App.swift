@@ -5,16 +5,34 @@ import SwiftUI
 @MainActor
 final class DeskDelegate: NSObject, NSApplicationDelegate {
     weak var model: DeskModel?
+    // Returns true to cancel the running file job, false to let it finish before quitting.
+    var shouldCancelFileJob: (String) -> Bool = DeskDelegate.askToCancelFileJob
+    var replyToTermination: (NSApplication) -> Void = { $0.reply(toApplicationShouldTerminate: true) }
     private var terminationFallback: DispatchWorkItem?
+
+    private static func askToCancelFileJob(_ progress: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "文件任务尚未完成"
+        alert.informativeText = progress + "\n取消后，已完成的项目会保留。"
+        alert.addButton(withTitle: "完成后退出")
+        alert.addButton(withTitle: "取消任务并退出")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model else { return .terminateNow }
         if let task = model.files.task {
+            // The window may already be closed, so its cancel button can be out of reach.
+            // Deletes and installs aren't cancellable and always run to completion.
+            if model.files.cancellable, shouldCancelFileJob(model.files.progress) {
+                model.files.cancel()
+            }
             Task {
                 await task.value
                 if self.applicationShouldTerminate(sender) == .terminateNow {
-                    sender.reply(toApplicationShouldTerminate: true)
+                    self.replyToTermination(sender)
                 }
             }
             return .terminateLater
@@ -26,7 +44,8 @@ final class DeskDelegate: NSObject, NSApplicationDelegate {
             replied = true
             self?.terminationFallback?.cancel()
             self?.terminationFallback = nil
-            sender.reply(toApplicationShouldTerminate: true)
+            if let self { self.replyToTermination(sender) }
+            else { sender.reply(toApplicationShouldTerminate: true) }
         }
         model.afterStop = finish
         let fallback = DispatchWorkItem { finish() }
