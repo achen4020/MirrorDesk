@@ -20,6 +20,10 @@ final class DeskDelegate: NSObject, NSApplicationDelegate {
         return alert.runModal() == .alertSecondButtonReturn
     }
 
+    // Set before the first window appears. App-wide, so alerts and file panels match.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.appearance = DeskTheme.stored(in: .standard).appearance
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model else { return .terminateNow }
@@ -70,6 +74,7 @@ struct MirrorDeskApp: App {
         Window("映台", id: "control") {
             MainView(model: model)
                 .onAppear { delegate.model = model }
+                .onChange(of: model.theme) { NSApp.appearance = $0.appearance }
                 .task { await model.monitor() }
         }
         .windowStyle(.hiddenTitleBar)
@@ -79,6 +84,12 @@ struct MirrorDeskApp: App {
             CommandGroup(replacing: .appSettings) {
                 Button("工具设置") { model.page = .tools }
                     .keyboardShortcut(",")
+            }
+            CommandGroup(before: .toolbar) {
+                Picker("外观", selection: $model.theme) {
+                    ForEach(DeskTheme.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                Divider()
             }
             CommandMenu("投屏") {
                 Button(model.page == .files ? "刷新文件" : "刷新设备") {

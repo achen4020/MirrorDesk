@@ -7,6 +7,24 @@ import XCTest
 final class MirrorDeskTests: XCTestCase {
     let phone = AndroidDevice(id: "USB-012", state: "device", model: "测试手机", kind: .usb)
 
+    @MainActor
+    func testThemeFollowsSystemByDefaultAndPersists() throws {
+        let rig = try TestRig()
+        defer { rig.clean() }
+        let model = rig.model()
+        XCTAssertEqual(model.theme, .system)
+        XCTAssertNil(model.theme.appearance)
+        model.theme = .light
+        XCTAssertEqual(rig.model().theme, .light)
+        XCTAssertEqual(rig.model().theme.appearance?.name, .aqua)
+        model.theme = .dark
+        XCTAssertEqual(rig.model().theme.appearance?.name, .darkAqua)
+        model.theme = .system
+        XCTAssertEqual(rig.model().theme, .system)
+        UserDefaults(suiteName: rig.suite)?.set("unknown", forKey: DeskTheme.key)
+        XCTAssertEqual(rig.model().theme, .system)
+    }
+
     func testDeviceListPreservesTransportAndAuthorization() {
         let list = AndroidDevice.parse("""
         * daemon started successfully

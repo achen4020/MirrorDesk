@@ -4,6 +4,36 @@ import SwiftUI
 
 enum DeskPage: String, CaseIterable { case mirror = "投屏控制", files = "手机文件", wireless = "无线连接", logs = "运行日志", tools = "工具设置" }
 enum WirelessMethod: String, CaseIterable { case direct = "IP 直连", pairing = "配对码", usb = "USB 转无线" }
+enum DeskTheme: String, CaseIterable {
+    case system, light, dark
+
+    static let key = "theme"
+    static func stored(in defaults: UserDefaults) -> DeskTheme {
+        defaults.string(forKey: key).flatMap(DeskTheme.init) ?? .system
+    }
+
+    var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon"
+        }
+    }
+    var appearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
 enum WirelessRemedy: Equatable { case openSettings, restartADB, pair(host: String) }
 
 private enum WirelessRetry: Equatable {
@@ -15,6 +45,9 @@ private enum WirelessRetry: Equatable {
 final class DeskModel: ObservableObject {
     let files = PhoneBrowser()
     @Published var page = DeskPage.mirror
+    @Published var theme: DeskTheme {
+        didSet { defaults.set(theme.rawValue, forKey: DeskTheme.key) }
+    }
     @Published var options: MirrorOptions {
         didSet { if let value = try? JSONEncoder().encode(options) { defaults.set(value, forKey: "mirrorOptions") } }
     }
@@ -83,6 +116,7 @@ final class DeskModel: ObservableObject {
         self.engineInstaller = engineInstaller
         self.retryBaseSeconds = max(1, retryBaseSeconds)
         self.retrySeconds = max(1, retryBaseSeconds)
+        theme = DeskTheme.stored(in: defaults)
         let stored = defaults.data(forKey: "mirrorOptions")
         options = stored.flatMap { try? JSONDecoder().decode(MirrorOptions.self, from: $0) } ?? MirrorOptions()
         let folder = defaults.string(forKey: "toolFolder") ?? ""

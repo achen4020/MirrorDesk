@@ -44,6 +44,7 @@ struct MainView: View {
             railButton(.logs, icon: "text.alignleft")
             railButton(.tools, icon: "gearshape.fill")
             Spacer(minLength: 8)
+            themeSwitch.padding(.leading, 6).padding(.bottom, 12)
             HStack(spacing: 10) {
                 Image(systemName: "iphone").font(.system(size: 15)).foregroundStyle(.white)
                     .frame(width: 34, height: 34)
@@ -58,6 +59,24 @@ struct MainView: View {
                 }
             }.padding(.horizontal, 6).accessibilityElement(children: .combine)
         }.padding(.horizontal, 13).padding(.bottom, 18)
+    }
+
+    private var themeSwitch: some View {
+        HStack(spacing: 2) {
+            ForEach(DeskTheme.allCases, id: \.self) { theme in
+                let current = model.theme == theme
+                Button { model.theme = theme } label: {
+                    Label(theme.label, systemImage: theme.symbol).labelStyle(.iconOnly)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(current ? Ink.text : Ink.secondary)
+                        .frame(width: 32, height: 25)
+                        .background(current ? Ink.selected : Color.clear, in: Capsule())
+                        .contentShape(Capsule())
+                }.buttonStyle(.plain).help("外观：" + theme.label)
+                    .accessibilityAddTraits(current ? .isSelected : [])
+            }
+        }.padding(3).overlay(Capsule().strokeBorder(Ink.line))
+            .accessibilityElement(children: .contain).accessibilityLabel("外观")
     }
 
     private func railButton(_ page: DeskPage, icon: String) -> some View {
