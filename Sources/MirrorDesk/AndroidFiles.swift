@@ -45,23 +45,33 @@ struct PhoneItem: Identifiable, Hashable {
         return !isFolder && ["txt", "md", "log", "json", "xml", "csv", "html", "css", "ini", "yaml", "yml", "js", "conf"].contains(ext)
     }
 
-    static func parse(_ output: String, in folder: PhonePath) throws -> [PhoneItem] {
-        var names = Set<String>()
-        var items = [PhoneItem]()
-        for record in output.split(separator: "\0") {
-            let parts = record.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: false)
+    // Names that can't be addressed reliably are left out and counted, so one
+    // odd name doesn't hide the folder. Malformed records still fail.
+    static func parse(_ output: String, in folder: PhonePath) throws -> PhoneListing {
+        var found = [PhoneItem]()
+        var uses = [String: Int]()
+        var skipped = 0
+        // Split by scalar. A name may start with a combining mark that would join the separator.
+        for record in output.unicodeScalars.split(separator: "\0") {
+            let parts = record.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: false).map { String($0) }
             guard parts.count == 5, let type = parts[0].first,
                   let size = Int64(parts[1]), size >= 0,
                   let time = Double(parts[2]), time.isFinite, let inode = UInt64(parts[3]) else {
                 throw DeskError("无法读取目录信息，请刷新后重试。")
             }
+            let name = parts[4]
+            guard !name.isEmpty, name != ".", name != "..", !name.unicodeScalars.contains("/") else {
+                throw DeskError("无法读取目录信息，请刷新后重试。")
+            }
             guard type == "-" || type == "d" else { continue }
-            let child = try folder.child(String(parts[4]))
-            guard names.insert(child.name).inserted else { throw DeskError("目录中有无法区分的同名项目。") }
-            items.append(PhoneItem(location: child, isFolder: type == "d", bytes: size,
+            guard let child = try? folder.child(name) else { skipped += 1; continue }
+            uses[name, default: 0] += 1
+            found.append(PhoneItem(location: child, isFolder: type == "d", bytes: size,
                                    modified: Date(timeIntervalSince1970: time), inode: inode))
         }
-        return items
+        // Swift treats canonically equivalent names as equal, while Android keeps them apart.
+        let items = found.filter { uses[$0.id] == 1 }
+        return PhoneListing(items: items, skipped: skipped + found.count - items.count)
     }
 
     fileprivate func check() throws -> String {
@@ -73,6 +83,11 @@ struct PhoneItem: Identifiable, Hashable {
         [ \(flag) \(path) ] && [ "$(stat -c %i \(path))" = '\(inode)' ] || { echo '项目已变化，请刷新后重试'; exit 1; }
         """
     }
+}
+
+struct PhoneListing {
+    let items: [PhoneItem]
+    let skipped: Int
 }
 
 struct PhoneDocument {
@@ -96,6 +111,16 @@ struct AndroidFiles: Equatable {
     let tools: Toolchain
     let device: AndroidDevice
     let wireless: SavedWirelessDevice?
+
+    // Whether a new connection reaches the phone this one was made for.
+    func isSamePhone(as other: AndroidFiles) -> Bool {
+        guard device.kind == other.device.kind, device.model == other.device.model else { return false }
+        switch device.kind {
+        case .usb: return device.id == other.device.id
+        case .wireless: return wireless?.serial != nil && wireless?.serial == other.wireless?.serial
+        case .emulator: return false
+        }
+    }
 
     // Recheck the selection after modal dialogs. Pin every subsequent command
     // to its original transport, even if the phone reconnects at the same IP.
@@ -122,7 +147,7 @@ struct AndroidFiles: Equatable {
         try await run(["shell", "-T", command], action, timeout: timeout)
     }
 
-    func list(_ folder: PhonePath) async throws -> [PhoneItem] {
+    func list(_ folder: PhonePath) async throws -> PhoneListing {
         // Null-separated records preserve spaces, quotes and embedded newlines.
         // Earlier Android toybox builds lack find -printf.
         let command = #"""
@@ -218,7 +243,8 @@ struct AndroidFiles: Equatable {
             }
             await report(0)
             do {
-                // Recheck later selections after waiting for the preceding transfers.
+                // Recheck later selections and the device after waiting for the preceding transfers.
+                if index > 0 { try await verify() }
                 if index > 0, try uploadSize(url) != size { throw DeskError("文件大小已变化，请重新选择。") }
                 try await publish(url, to: folder.child(url.lastPathComponent), replacing: nil,
                                   progress: progress == nil || size == 0 ? nil : report)
@@ -265,8 +291,9 @@ struct AndroidFiles: Equatable {
         let stage = try destination.parent.child(".mirrordesk-" + UUID().uuidString)
         let payload = try stage.child("payload")
         let preflight = document == nil ? requireAvailable(destination) : ""
-        try await shell(destination.parent.check + "\n" + preflight + "\nmkdir " + stage.quoted, "准备上传")
         do {
+            // A cancelled mkdir may still have run on the phone, so it shares the cleanup below.
+            try await shell(destination.parent.check + "\n" + preflight + "\nmkdir " + stage.quoted, "准备上传")
             try await push(local, to: payload, progress: progress)
             try Task.checkCancellation()
             let commit: String
@@ -286,7 +313,7 @@ struct AndroidFiles: Equatable {
             _ = await Task.detached { try? await shell(stage.check + "\nrm -r " + stage.quoted, "清理上传缓存") }.value
             throw error
         }
-        _ = try? await shell("rmdir " + stage.quoted, "清理上传缓存")
+        _ = await Task.detached { try? await shell("rmdir " + stage.quoted, "清理上传缓存") }.value
     }
 
     @discardableResult

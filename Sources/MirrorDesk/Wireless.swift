@@ -253,24 +253,33 @@ extension Toolchain {
         return SavedWirelessDevice(id: guid + "._adb-tls-connect._tcp")
     }
 
+    // The returned target carries the USB phone's serial, so the caller can
+    // confirm that the wireless address reaches the same phone.
     func switchToWiFi(_ device: AndroidDevice, port: String,
-                      progress: @escaping @MainActor (String) -> Void) async throws -> String {
+                      enabled: @MainActor (SavedWirelessDevice) -> Void,
+                      progress: @escaping @MainActor (String) -> Void) async throws -> SavedWirelessDevice {
         guard device.ready, device.kind == .usb else { throw DeskError("请先选择一台已授权的 USB 设备。") }
         let number = try WirelessAddress.port(port)
+        guard let serial = try await wirelessSerial(for: device.id) else {
+            throw DeskError("未能读取这台手机的序列号，无法确认转为无线后仍是同一台手机。请改用「配对码」或「IP 直连」。")
+        }
         await progress("正在读取手机的 Wi-Fi 地址…")
         let addresses = try await runADB(["-s", device.id, "shell", "ip", "-o", "-4", "addr", "show"]).checked("读取手机网络地址")
         guard let ip = WirelessAddress.phoneWiFiIP(addresses) else {
             throw DeskError("未读到手机的 Wi-Fi 地址。请让手机和 Mac 加入同一个 Wi-Fi，然后重试。")
         }
         let endpoint = try WirelessAddress.endpoint(host: ip, port: String(number))
+        guard var target = SavedWirelessDevice(id: endpoint) else { throw DeskError("无法读取手机的无线地址。") }
+        target.serial = serial
         await progress("正在为所选手机启用无线端口 \(number)…")
         _ = try await runADB(["-s", device.id, "tcpip", String(number)]).checked("启用无线端口")
+        await enabled(target)
         await progress("正在连接 " + endpoint + "…")
         var last = ""
         let delays = [550, 900, 1500, 2200]
         for delay in delays {
             try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
-            do { try await connect(to: endpoint); return endpoint }
+            do { try await connect(to: endpoint); return target }
             catch let failure as ADBAddressFailure where failure.reason == .denied || delay == delays.last { throw failure }
             catch { last = error.localizedDescription }
         }

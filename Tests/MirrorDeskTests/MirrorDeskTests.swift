@@ -777,6 +777,7 @@ struct TestRig {
         try Self.adbScript.write(to: adb, atomically: true, encoding: .utf8)
         try Self.mirrorScript.write(to: scrcpy, atomically: true, encoding: .utf8)
         for file in [adb, scrcpy] { try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path) }
+        try Data().write(to: folder.appendingPathComponent("scrcpy-server"))
         tools = Toolchain(adb: adb, scrcpy: scrcpy)
     }
     @MainActor func model() -> DeskModel { DeskModel(defaults: UserDefaults(suiteName: suite)!, fixedTools: tools) }
@@ -796,8 +797,11 @@ struct TestRig {
     case "$1" in
       version) echo "Android Debug Bridge version 1.0.41"; echo "Version 37.0.1" ;;
       devices)
+        if [ -f fail-devices ]; then echo "error: protocol fault"; exit 1; fi
         echo "List of devices attached"
         if [ -f unauthorized ]; then echo "USB-012 unauthorized transport_id:2"; exit 0; fi
+        if [ -f twins ]; then echo "SAME device usb:1 model:A transport_id:2"; echo "SAME device usb:2 model:B transport_id:3"; exit 0; fi
+        if [ -f usb-transport ]; then echo "USB-012 device usb:12 model:Test_Device transport_id:$(cat usb-transport)"; exit 0; fi
         if [ ! -f no-usb ]; then echo "USB-012 device usb:12 model:Test_Device transport_id:2"; fi
         if [ -f other-transport ]; then echo "EXTERNAL future-state"; fi
         if [ -f online-alias ]; then echo "$(cat online-alias) device model:Test_Device transport_id:14"; fi
@@ -830,13 +834,14 @@ struct TestRig {
       kill-server) : ;;
       start-server) if [ ! -f deny-after-restart ]; then rm -f deny-connect no-route; fi ;;
       -t)
-        [ "$2" = "2" ] || exit 17
+        case "$2" in 2|3|9) ;; *) exit 17 ;; esac
         case "$3" in
           shell)
             case "$5" in
               *"find . -mindepth"*) cat listing ;;
               *"pm install"*) cat install-result ;;
               *"stat -c %s "*"/payload'"*|*"find "*"/payload'"*) cat received-bytes ;;
+              *"rm -r"*) if [ -f slow-clean ]; then sleep 1; echo CLEANED >> trace; fi ;;
             esac ;;
           install) cat install-result ;;
           push)
@@ -861,6 +866,7 @@ struct TestRig {
                   ro.serialno)
                     if [ -f serial-read-error ]; then echo "error: device offline" >&2; exit 1; fi
                     if [ -f online-alias ] && [ "$2" = "$(cat online-alias)" ]; then echo "USB-012"
+                    elif [ -f wireless-serial ] && [ "$2" != "USB-012" ]; then cat wireless-serial
                     elif [ -f serial ]; then cat serial
                     else echo "USB-012"
                     fi ;;
@@ -885,14 +891,15 @@ struct TestRig {
         echo "$*" >> "$(dirname "$0")/mirror-attempts"
         case " $* " in
             *" --force-adb-forward "*) ;;
-            *) echo "ERROR: Server connection failed"; exit 1 ;;
+            *) if [ -e "$(dirname "$0")/swap-on-fail" ]; then echo OTHER > "$(dirname "$0")/wireless-serial"; fi
+               echo "ERROR: Server connection failed"; exit 1 ;;
         esac
     fi
     for arg do
         case "$arg" in --record=*) file=${arg#--record=} ;; esac
     done
     finish() {
-        if [ -n "$file" ]; then
+        if [ -n "$file" ] && [ ! -e "$(dirname "$0")/no-record" ]; then
             echo fixture > "$file"
             echo "INFO: Recording complete to mp4 file: $file"
         fi

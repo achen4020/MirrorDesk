@@ -29,6 +29,16 @@ enum FileEditor: Identifiable {
     }
 }
 
+final class FileDraft: ObservableObject {
+    @Published var name: String
+    @Published var text = ""
+
+    init(_ form: FileEditor) {
+        name = form.initialName
+        if case .edit(let document) = form { text = document.text }
+    }
+}
+
 enum FileOrder: String, CaseIterable {
     case name = "名称", modified = "最近修改", size = "大小"
 
@@ -45,6 +55,7 @@ final class PhoneBrowser: ObservableObject {
     @Published private(set) var connection: AndroidFiles?
     @Published private(set) var folder = PhonePath.root
     @Published private(set) var items: [PhoneItem] = []
+    @Published private(set) var skipped = 0
     @Published var dragging = false
     @Published var selection: Set<String> = []
     @Published var query = "" {
@@ -55,13 +66,18 @@ final class PhoneBrowser: ObservableObject {
     }
     @Published var editor: FileEditor? {
         didSet {
-            if editor != nil {
+            if let editor {
+                draft = FileDraft(editor)
                 failed = false
                 status = ""
-            }
+            } else { settle() }
         }
     }
-    @Published var deleting: [PhoneItem] = []
+    // Outlives the sheet, so leaving the page doesn't reset what was typed.
+    private(set) var draft: FileDraft?
+    @Published var deleting: [PhoneItem] = [] {
+        didSet { if !deleting.isEmpty { deletionSource = connection } }
+    }
     @Published var preview: URL? {
         didSet { if preview == nil { clearPreview() } }
     }
@@ -72,36 +88,70 @@ final class PhoneBrowser: ObservableObject {
     @Published private(set) var cancellable = false
     @Published private(set) var downloaded: [URL] = []
     private var previewDirectory: URL?
-    private var session = UUID()
+    private var deletionSource: AndroidFiles?
+    // The latest device requested while a job or an open editor still needs the current one.
+    @Published private var pending: (target: AndroidFiles?, load: Bool)?
+    // A job's result, shown again after the switch that had to wait for it.
+    private var carried: (text: String, failed: Bool)?
+    // Set once the app is quitting. No new work may start after the current job.
+    var closing = false
     private(set) var task: Task<Void, Never>?
 
     var busy: Bool { !progress.isEmpty }
+    var switching: Bool { pending != nil }
     var visible: [PhoneItem] {
         query.isEmpty ? items : items.filter { $0.id.localizedStandardContains(query) }
     }
     var selected: [PhoneItem] { items.filter { selection.contains($0.id) } }
 
+    // Running jobs and unsaved edits belong to the device they started on.
+    // Only the most recent request is kept, and returning to the same device drops it.
     func attach(_ target: AndroidFiles?, load: Bool) {
-        if connection != target {
-            session = UUID()
-            task?.cancel()
-            task = nil
-            progress = ""
-            uploadProgress = nil
-            cancellable = false
-            status = ""
-            failed = false
-            connection = target
-            dragging = false
-            folder = .root
-            items = []
-            query = ""
-            editor = nil
-            deleting = []
-            downloaded = []
-            preview = nil
+        guard target != connection else {
+            pending = nil
+            if load, !busy { reload() }
+            return
         }
-        if load, !busy { open(folder) }
+        pending = (target, load)
+        settle()
+    }
+
+    private func settle(carrying result: (text: String, failed: Bool)? = nil) {
+        guard let next = pending, task == nil, !closing else { return }
+        if editor != nil {
+            // The same phone with a new transport may still receive the draft.
+            guard let connection, let target = next.target, connection.isSamePhone(as: target) else { return }
+            self.connection = target
+            pending = nil
+            return
+        }
+        pending = nil
+        if let result, !result.text.isEmpty, let device = connection?.device {
+            carried = ("「\(device.model)」" + result.text, result.failed)
+        }
+        connection = next.target
+        status = carried?.text ?? ""
+        failed = carried?.failed ?? false
+        dragging = false
+        folder = .root
+        items = []
+        skipped = 0
+        query = ""
+        deleting = []
+        downloaded = []
+        preview = nil
+        if next.load { reload() }
+    }
+
+    private func reload() {
+        let folder = folder
+        perform("正在打开 \(folder.name)…", carry: false) { client in
+            try await self.load(folder, using: client)
+            let note = self.carried
+            self.carried = nil
+            self.failed = note?.failed ?? false
+            return note?.text ?? ""
+        }
     }
 
     private func clearPreview() {
@@ -115,25 +165,26 @@ final class PhoneBrowser: ObservableObject {
     }
 
     private func load(_ path: PhonePath, using client: AndroidFiles) async throws {
-        let entries = try await client.list(path)
+        let listing = try await client.list(path)
         try Task.checkCancellation()
         if folder != path { query = "" }
         folder = path
-        items = entries.sorted(by: order.before)
+        items = listing.items.sorted(by: order.before)
+        skipped = listing.skipped
         selection.removeAll()
     }
 
-    // File jobs outlive a sidebar switch. A device change cancels the old job
-    // and prevents its completion from replacing the new device's contents.
+    // File jobs outlive a sidebar switch and a device change. The browser moves
+    // to the new device after the job, including its cleanup, has ended.
     private func perform(_ title: String, refresh: Bool = false, canCancel: Bool = false,
+                         whileSwitching: Bool = false, carry: Bool = true,
                          action: @escaping (AndroidFiles) async throws -> String) {
-        guard let client = connection, !busy else { return }
+        guard let client = connection, !busy, !closing, whileSwitching || !switching else { return }
         progress = title
         status = ""
         failed = false
         downloaded = []
         cancellable = canCancel
-        let session = session
         task = Task {
             var verified = false
             do {
@@ -144,47 +195,51 @@ final class PhoneBrowser: ObservableObject {
                 try Task.checkCancellation()
                 status = result
             } catch {
-                guard self.session == session else { return }
                 if Task.isCancelled { finishCancellation(refresh: refresh); return }
                 failed = true
                 uploadProgress = nil
                 status = error.localizedDescription
             }
-            guard self.session == session else { return }
-            guard !Task.isCancelled else { finishCancellation(refresh: refresh); return }
-            if refresh && verified {
+            if refresh, verified, !closing, !switching {
                 cancellable = false
                 do { try await load(folder, using: client) }
                 catch {
-                    guard self.session == session else { return }
                     failed = true
                     status += " 刷新失败，请重试。" + error.localizedDescription
                 }
             }
-            finish()
+            finish(carry: carry)
         }
     }
 
     private func finishCancellation(refresh: Bool) {
-        finish()
         let message = "操作已取消，已完成的项目会保留。"
-        if refresh {
+        if refresh, !closing, !switching {
+            clearJob()
             perform("正在刷新…") { client in
                 try await self.load(self.folder, using: client)
                 return message
             }
-        } else { status = message }
+        } else {
+            status = message
+            finish(carry: true)
+        }
     }
 
-    private func finish() {
+    private func clearJob() {
         progress = ""
         uploadProgress = nil
         cancellable = false
         task = nil
     }
 
+    private func finish(carry: Bool) {
+        clearJob()
+        settle(carrying: carry ? (status, failed) : nil)
+    }
+
     func open(_ path: PhonePath) {
-        perform("正在打开 \(path.name)…") { client in
+        perform("正在打开 \(path.name)…", carry: false) { client in
             try await self.load(path, using: client)
             return ""
         }
@@ -194,6 +249,7 @@ final class PhoneBrowser: ObservableObject {
         perform("正在读取 \(item.id)…", canCancel: true) { client in
             let document = try await client.readText(item)
             try Task.checkCancellation()
+            guard !self.switching else { throw DeskError("设备连接已变化，请重新选择设备。") }
             self.editor = .edit(document)
             return ""
         }
@@ -218,7 +274,8 @@ final class PhoneBrowser: ObservableObject {
 
     func save(_ form: FileEditor, name: String, text: String) {
         let folder = folder
-        perform("正在保存…", refresh: true) { client in
+        // Always saves to the device the draft came from. verify() rejects it if that device is gone.
+        perform("正在保存…", refresh: true, whileSwitching: true) { client in
             switch form {
             case .folder: try await client.createFolder(in: folder, name: name)
             case .rename(let item): try await client.rename(item, to: name)
@@ -243,6 +300,8 @@ final class PhoneBrowser: ObservableObject {
                 let label = item[keyPath: name]
                 self.progress = "\(title) \(completed + 1)/\(items.count) · \(label)"
                 do {
+                    // perform() verified the first item. The device may change during long batches.
+                    if completed > 0 { try await client.verify() }
                     try await action(client, item)
                     completed += 1
                 } catch {
@@ -256,10 +315,8 @@ final class PhoneBrowser: ObservableObject {
     func upload(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         let folder = folder
-        let session = session
         perform("正在计算上传大小…", refresh: true, canCancel: true) { client in
             try await client.upload(urls, into: folder) { update in
-                guard self.session == session else { return }
                 if self.uploadProgress?.itemIndex != update.itemIndex {
                     let name = urls[update.itemIndex].lastPathComponent
                     self.progress = "上传 \(update.itemIndex + 1)/\(urls.count) · \(name)"
@@ -279,6 +336,11 @@ final class PhoneBrowser: ObservableObject {
     }
 
     func delete(_ entries: [PhoneItem]) {
+        guard let deletionSource, deletionSource == connection else {
+            failed = true
+            status = "设备连接已变化，没有删除任何项目。请重新选择。"
+            return
+        }
         batch("删除", items: entries, name: \.id, refresh: true, canCancel: false) { client, entry in
             try await client.delete(entry)
         }

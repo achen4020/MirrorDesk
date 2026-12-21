@@ -33,6 +33,7 @@ final class DeskDelegate: NSObject, NSApplicationDelegate {
             if model.files.cancellable, shouldCancelFileJob(model.files.progress) {
                 model.files.cancel()
             }
+            model.files.closing = true
             Task {
                 await task.value
                 if self.applicationShouldTerminate(sender) == .terminateNow {

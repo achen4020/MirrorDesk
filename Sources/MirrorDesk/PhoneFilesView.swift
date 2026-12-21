@@ -12,7 +12,7 @@ struct PhoneFilesView: View {
             HStack(spacing: 10) {
                 SectionTitle(title: "手机文件")
                 Spacer()
-                DeviceMenu(model: model, title: deviceTitle).disabled(files.busy)
+                DeviceMenu(model: model, title: deviceTitle)
                 if files.connection != nil {
                     Button { pickFiles(apk: true) } label: {
                         Label("安装 APK", systemImage: "shippingbox")
@@ -47,7 +47,7 @@ struct PhoneFilesView: View {
         .onDisappear { files.preview = nil }
         .quickLookPreview($files.preview)
         .sheet(item: $files.editor) { form in
-            PhoneEditorSheet(files: files, form: form)
+            if let draft = files.draft { PhoneEditorSheet(files: files, form: form, draft: draft) }
         }
         .alert("从手机删除 \(files.deleting.count) 项？",
                isPresented: Binding(get: { !files.deleting.isEmpty }, set: { if !$0 { files.deleting = [] } }),
@@ -56,12 +56,14 @@ struct PhoneFilesView: View {
             Button("取消", role: .cancel) {}
         } message: { entries in
             let names = entries.prefix(3).map(\.id).joined(separator: "、")
-            Text("将永久删除「\(names)」\(entries.count > 3 ? "等项目" : "")及所选文件夹中的内容。")
+            let contents = entries.contains(where: \.isFolder) ? "及所选文件夹中的全部内容，包括映台未显示的项目" : ""
+            Text("将永久删除「\(names)」\(entries.count > 3 ? "等项目" : "")\(contents)。")
         }
     }
 
     private var deviceTitle: String {
-        guard let device = model.selected else { return "选择设备" }
+        // While a job finishes, keep naming the device it runs on.
+        guard let device = files.switching ? files.connection?.device : model.selected else { return "选择设备" }
         return device.model + " · " + device.kind.rawValue
     }
 
@@ -71,6 +73,10 @@ struct PhoneFilesView: View {
             Subhead(title: model.selected?.stateName ?? "连接 Android 设备")
             Text("用 USB 或无线调试连接手机，并在手机上允许这台 Mac 调试。")
                 .foregroundStyle(Ink.secondary).multilineTextAlignment(.center)
+            if !files.status.isEmpty {
+                Text(files.status).font(.callout).foregroundStyle(files.failed ? Ink.warning : Ink.secondary)
+                    .multilineTextAlignment(.center).lineLimit(4).textSelection(.enabled)
+            }
             HStack {
                 Button("刷新设备") { Task { await model.scan(manual: true) } }
                     .disabled(model.wifiBusy || model.scanning || model.tools.adb == nil)
@@ -197,7 +203,9 @@ struct PhoneFilesView: View {
         }
         .overlay {
             if entries.isEmpty && !files.busy && !files.failed {
-                Text(files.query.isEmpty ? "文件夹为空，可从 Finder 拖入文件" : "没有匹配的项目")
+                Text(!files.query.isEmpty ? "没有匹配的项目"
+                     : files.skipped > 0 ? "此文件夹中的 \(files.skipped) 个项目因名称无法识别而未显示"
+                     : "文件夹为空，可从 Finder 拖入文件")
                     .foregroundStyle(Ink.secondary).allowsHitTesting(false)
             }
         }
@@ -255,6 +263,7 @@ struct PhoneFilesView: View {
                     Text(files.progress).lineLimit(1).truncationMode(.middle)
                     Spacer()
                 }
+                if files.switching { Text("设备已变化，任务结束后切换").foregroundStyle(Ink.warning).fixedSize() }
                 if files.cancellable { Button("取消") { files.cancel() } }
             } else {
                 if !files.status.isEmpty {
@@ -267,6 +276,10 @@ struct PhoneFilesView: View {
                         .buttonStyle(.link)
                 }
                 Spacer(minLength: 2)
+                if files.skipped > 0 {
+                    Text("未显示 \(files.skipped) 项").foregroundStyle(Ink.warning).fixedSize()
+                        .help("这些项目的名称无法识别，或与同一文件夹中的其他项目无法区分")
+                }
                 Text(files.selection.isEmpty ? "\(files.visible.count) 项" : "已选 \(files.selection.count) 项").fixedSize()
             }
         }.font(.caption).foregroundStyle(Ink.secondary)
@@ -298,26 +311,10 @@ struct PhoneFilesView: View {
     }
 }
 
-private final class FileDraft: ObservableObject {
-    @Published var name: String
-    @Published var text = ""
-
-    init(_ form: FileEditor) {
-        name = form.initialName
-        if case .edit(let document) = form { text = document.text }
-    }
-}
-
 private struct PhoneEditorSheet: View {
     @ObservedObject var files: PhoneBrowser
     let form: FileEditor
-    @StateObject private var draft: FileDraft
-
-    init(files: PhoneBrowser, form: FileEditor) {
-        self.files = files
-        self.form = form
-        _draft = StateObject(wrappedValue: FileDraft(form))
-    }
+    @ObservedObject var draft: FileDraft
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -333,6 +330,10 @@ private struct PhoneEditorSheet: View {
                     .scrollContentBackground(.hidden).padding(8).frame(minHeight: 245)
                     .background(Ink.surface, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+            }
+            if files.switching {
+                Text("设备连接已变化，内容已保留。重新连接同一台手机后可以继续保存，也可以先复制内容。")
+                    .foregroundStyle(Ink.warning).fixedSize(horizontal: false, vertical: true)
             }
             if files.failed { Text(files.status).foregroundStyle(Ink.warning).lineLimit(3).textSelection(.enabled) }
             HStack {

@@ -14,7 +14,7 @@ struct WirelessRemedyButton: View {
             }
         case .restartADB:
             Button("重启 ADB 并重试") { Task { await model.restartADBAndRetry() } }
-                .disabled(model.wifiBusy || model.scanning || model.active)
+                .disabled(model.wifiBusy || model.scanning || model.active || model.filesBusy)
                 .help("仅在本机 ADB 的设备列表为空时重启服务，并从映台重试连接。")
         case .pair:
             Button("重新配对此 Mac") { model.openPairing() }
@@ -303,7 +303,8 @@ struct DeviceMenu: View {
     let title: String
     var body: some View {
         Menu {
-            ForEach(model.devices) { device in
+            // Phones with duplicate serials share an id.
+            ForEach(Array(model.devices.enumerated()), id: \.offset) { _, device in
                 Button {
                     model.select(device.id)
                 } label: {
@@ -311,10 +312,10 @@ struct DeviceMenu: View {
                     if device.id == model.selectedID { Label(name, systemImage: "checkmark") }
                     else { Text(name) }
                 }
-                .disabled(device.kind == .wireless && !device.ready)
+                .disabled((device.kind == .wireless && !device.ready) || device.state == AndroidDevice.duplicateState)
             }
         } label: { PillLabel(title: title) }
-        .plainMenu().fixedSize().disabled(model.devices.isEmpty || model.active || model.wifiBusy)
+        .plainMenu().fixedSize().disabled(model.devices.isEmpty || model.active || model.wifiBusy || model.filesBusy || !model.installProgress.isEmpty)
     }
 }
 

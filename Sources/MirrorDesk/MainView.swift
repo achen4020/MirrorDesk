@@ -257,7 +257,7 @@ struct MirrorView: View {
 
     private var primaryDisabled: Bool {
         if model.active { return model.phase == .stopping }
-        if offersReconnect { return model.scanning || model.wifiBusy || !model.installProgress.isEmpty }
+        if offersReconnect { return model.scanning || model.wifiBusy || model.filesBusy || !model.installProgress.isEmpty }
         return model.wifiBusy || !model.installProgress.isEmpty || (model.engineReady && model.selected?.ready != true)
     }
 

@@ -68,6 +68,8 @@ final class DeskModel: ObservableObject {
     @Published var notice: String?
     @Published private(set) var lastRecording: URL?
     @Published private(set) var installProgress = ""
+    // Mirrors files.busy for views that don't observe the browser.
+    @Published private(set) var filesBusy = false
     @Published private(set) var wifiBusy = false
     @Published private(set) var wifiMessage = ""
     @Published private(set) var wifiError = false
@@ -87,6 +89,9 @@ final class DeskModel: ObservableObject {
     private let retryBaseSeconds: Int
     private var pendingRepair: (failure: ADBAddressFailure, retry: WirelessRetry)?
     private var pendingForm: WirelessRetry?
+    // Kept when a USB switch enabled the port but couldn't connect yet, so a
+    // retry by address still has to reach the same phone.
+    private var usbHandoff: SavedWirelessDevice?
     private var lastRepairEndpoint: String?
     private var customFolder: String
     private var wantedID: String?
@@ -104,6 +109,8 @@ final class DeskModel: ObservableObject {
     private var recordingComplete = false
     private var lastSessionError = ""
     private var startupFallback: [String]?
+    private var sessionDevice: AndroidDevice?
+    private var startupRetry: Task<Void, Never>?
     var afterStop: (() -> Void)?
 
     init(defaults: UserDefaults = .standard, fixedTools: Toolchain? = nil,
@@ -130,6 +137,7 @@ final class DeskModel: ObservableObject {
         host = defaults.string(forKey: "wirelessHost") ?? previous?.host ?? ""
         connectPort = defaults.string(forKey: "wirelessPort") ?? previous?.port ?? "5555"
         usbPort = defaults.string(forKey: "usbPort") ?? "5555"
+        files.$progress.map { !$0.isEmpty }.removeDuplicates().assign(to: &$filesBusy)
     }
 
     var selected: AndroidDevice? { devices.first { $0.id == selectedID } }
@@ -139,6 +147,8 @@ final class DeskModel: ObservableObject {
         return AndroidFiles(tools: tools, device: device, wireless: device.kind == .wireless ? savedWireless : nil)
     }
     var active: Bool { phase != .idle }
+    // A file job or an open editor depends on the current device and tools.
+    private var filesInUse: Bool { files.busy || files.editor != nil }
     var engineReady: Bool { tools.ready && engineCompatible && versions["adb"] != "无法运行" }
     var selectedName: String { deviceModel.isEmpty ? selected?.model ?? "" : deviceModel }
     var hasWirelessTarget: Bool { savedWireless != nil || pendingForm != nil }
@@ -192,6 +202,7 @@ final class DeskModel: ObservableObject {
                 let version = line.split(separator: " ").dropFirst().first.map(String.init) ?? ""
                 result["scrcpy"] = version
                 compatible = (Int(version.prefix(while: { $0.isNumber })) ?? 0) >= 3
+                if inspected.server == nil { result["scrcpy"] = "缺少 scrcpy-server"; compatible = false }
             } else { result["scrcpy"] = "无法运行"; compatible = false }
         }
         guard tools == inspected else { return }
@@ -230,7 +241,8 @@ final class DeskModel: ObservableObject {
             if changed || manual || !scanError.isEmpty { log("检测到 \(found.count) 台设备。") }
             scanError = ""
             if changed { devices = found }
-            if !active, installProgress.isEmpty {
+            // Recovery may reconnect or switch devices, so it waits for a running file job.
+            if !active, !files.busy, installProgress.isEmpty {
                 if let target = savedWireless {
                     await restoreIfNeeded(target, found: found, manual: manual, changed: changed)
                 } else {
@@ -262,13 +274,19 @@ final class DeskModel: ObservableObject {
             if scanError != message || manual { log(message, .error) }
             scanError = message
             devices = []
-            verifiedWireless = nil
-            if !active { applySelection(nil) }
+            // One failed poll doesn't end a session or a file job. Both resume
+            // with the same transport once ADB lists it again.
+            if !active, !files.busy {
+                if selectedID != nil, savedWireless == nil { wantedID = selectedID }
+                verifiedWireless = nil
+                applySelection(nil)
+            }
         }
     }
 
     func select(_ id: String) {
-        guard !active, !wifiBusy, let device = devices.first(where: { $0.id == id }) else { return }
+        guard !active, !wifiBusy, !filesInUse, installProgress.isEmpty,
+              let device = devices.first(where: { $0.id == id }) else { return }
         connectionRevision = UUID()
         if device.kind == .wireless {
             guard device.ready, let target = SavedWirelessDevice(id: id) else { return }
@@ -378,6 +396,7 @@ final class DeskModel: ObservableObject {
     private func storeWireless(_ target: SavedWirelessDevice?) {
         clearNetworkRemedy()
         pendingForm = nil
+        usbHandoff = nil
         awaitingPairedService = false
         lastRepairEndpoint = nil
         savedWireless = target
@@ -471,7 +490,7 @@ final class DeskModel: ObservableObject {
 
     // Only the explicit recovery button may restart the shared server.
     func restartADBAndRetry() async {
-        guard !wifiBusy, !active, installProgress.isEmpty, networkRemedy == .restartADB,
+        guard !wifiBusy, !active, !filesInUse, installProgress.isEmpty, networkRemedy == .restartADB,
               let repair = pendingRepair else { return }
         guard repair.retry == .saved || repair.retry == currentForm else {
             clearNetworkRemedy()
@@ -553,12 +572,7 @@ final class DeskModel: ObservableObject {
         Task {
             defer { wifiBusy = false }
             do {
-                let current = try await tools.listedDevices()
-                guard current.contains(selected) else { throw WirelessLookupError.notOnline }
-                if target.hasIdentity {
-                    _ = try await tools.resolveWireless(target, among: [selected], allowConnect: false)
-                }
-                try Task.checkCancellation()
+                try await confirm(selected, as: target)
                 startSession(executable, device: selected)
             } catch {
                 verifiedWireless = nil
@@ -569,6 +583,14 @@ final class DeskModel: ObservableObject {
                 report(error)
             }
         }
+    }
+
+    private func confirm(_ device: AndroidDevice, as target: SavedWirelessDevice) async throws {
+        guard try await tools.listedDevices().contains(device) else { throw WirelessLookupError.notOnline }
+        if target.hasIdentity {
+            _ = try await tools.resolveWireless(target, among: [device], allowConnect: false)
+        }
+        try Task.checkCancellation()
     }
 
     private func startSession(_ executable: URL, device selected: AndroidDevice) {
@@ -585,6 +607,7 @@ final class DeskModel: ObservableObject {
             startupFallback = selected.kind == .wireless ? args + ["--force-adb-forward"] : nil
             phase = .starting
             activeName = selectedName
+            sessionDevice = selected
             sessionRecording = recording
             recordingComplete = false
             lastSessionError = ""
@@ -621,6 +644,7 @@ final class DeskModel: ObservableObject {
     func stopMirror() {
         guard active, phase != .stopping else { return }
         phase = .stopping
+        startupRetry?.cancel()
         mirror?.stop()
     }
 
@@ -629,22 +653,44 @@ final class DeskModel: ObservableObject {
         let fallback = startupFallback
         startupFallback = nil
         if status != 0, phase == .starting, lastSessionError.localizedCaseInsensitiveContains("server connection failed"),
-           let fallback, let engine = tools.scrcpy,
+           let fallback, let engine = tools.scrcpy, let device = sessionDevice, let target = savedWireless,
            sessionRecording.map({ !FileManager.default.fileExists(atPath: $0.path) }) ?? true {
             log("无线投屏握手中断，正在通过 ADB 正向转发重试一次。", .warning)
             lastSessionError = ""
-            do { try launch(engine, arguments: fallback); return }
-            catch { lastSessionError = error.localizedDescription }
+            mirror = nil
+            mirrorID = nil
+            // The address may belong to another phone by now, as before the first attempt.
+            startupRetry = Task {
+                do {
+                    try await confirm(device, as: target)
+                    try launch(engine, arguments: fallback)
+                    startupRetry = nil
+                } catch {
+                    startupRetry = nil
+                    lastSessionError = error.localizedDescription
+                    endSession(status)
+                }
+            }
+            return
         }
+        endSession(status)
+    }
+
+    private func endSession(_ status: Int32) {
         let stopped = phase == .stopping
         phase = .idle
         mirror = nil
         mirrorID = nil
+        sessionDevice = nil
         activeName = ""
         frameSize = ""
-        if let url = sessionRecording,
-           let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
-            if recordingComplete {
+        if let url = sessionRecording {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size == 0 {
+                let message = "录屏没有保存，未生成有效的视频文件：" + url.path
+                // A failed session reports its own error below.
+                if status == 0 || stopped { report(DeskError(message)) } else { log(message, .warning) }
+            } else if recordingComplete {
                 lastRecording = url
                 log("录屏已保存至 " + url.path, .success)
             } else {
@@ -673,7 +719,7 @@ final class DeskModel: ObservableObject {
     }
 
     func setToolFolder(_ url: URL?) async {
-        guard !active, installProgress.isEmpty, !wifiBusy else { return }
+        guard !active, !filesInUse, installProgress.isEmpty, !wifiBusy else { return }
         if let url {
             let locatable = ["adb", "scrcpy"].contains { FileManager.default.isExecutableFile(atPath: url.appendingPathComponent($0).path) }
             guard locatable else { report(DeskError("这个目录中没有找到 scrcpy 或 adb 可执行文件。")); return }
@@ -684,7 +730,7 @@ final class DeskModel: ObservableObject {
     }
 
     func reloadTools(beforeScan: (() -> Void)? = nil) async {
-        guard !active, !wifiBusy else { return }
+        guard !active, !wifiBusy, !filesInUse else { return }
         clearNetworkRemedy()
         lastRepairEndpoint = nil
         tools = customFolder.isEmpty ? (fixedTools ?? Toolchain.detect(customFolder: "")) : Toolchain.detect(customFolder: customFolder)
@@ -695,7 +741,7 @@ final class DeskModel: ObservableObject {
     }
 
     func install(archive: URL? = nil) async {
-        guard installProgress.isEmpty, !active, !wifiBusy else { return }
+        guard installProgress.isEmpty, !active, !wifiBusy, !filesInUse else { return }
         installProgress = "正在准备…"
         do {
             try await engineInstaller(archive) { self.installProgress = $0 }
@@ -703,6 +749,8 @@ final class DeskModel: ObservableObject {
             defaults.removeObject(forKey: "toolFolder")
             installProgress = "正在检测工具…"
             await reloadTools(beforeScan: { self.installProgress = "" })
+            // Also covers a reload that returned early because something else started.
+            installProgress = ""
             log("官方投屏工具已就绪。", .success)
             page = .mirror
         } catch {
@@ -714,7 +762,7 @@ final class DeskModel: ObservableObject {
     private static let pairingSuccess = "配对成功。正在等待设备广播连接端口，也可以填写「无线调试」主页上的连接端口。"
 
     func wirelessAction(disconnect target: AndroidDevice? = nil) async {
-        guard !wifiBusy, !active, installProgress.isEmpty, tools.adb != nil else { return }
+        guard !wifiBusy, !active, !filesInUse, installProgress.isEmpty, tools.adb != nil else { return }
         connectionRevision = UUID()
         clearNetworkRemedy()
         wifiBusy = true
@@ -735,7 +783,22 @@ final class DeskModel: ObservableObject {
             } else {
                 switch wifiMethod {
                 case .direct:
-                    let target = try await tools.directTarget(host: host, port: connectPort, previous: savedWireless)
+                    var target: SavedWirelessDevice
+                    do { target = try await tools.directTarget(host: host, port: connectPort, previous: savedWireless) }
+                    catch {
+                        // Without a port there is no address to try yet. A different
+                        // IP still means the user has moved on from the saved phone.
+                        if connectPort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                           let wanted = try? WirelessAddress.endpoint(host: host, port: "1"),
+                           let saved = savedWireless?.endpoint.flatMap(WirelessAddress.parts),
+                           wanted != (try? WirelessAddress.endpoint(host: saved.host, port: "1")) {
+                            pendingForm = currentForm
+                        }
+                        throw error
+                    }
+                    if let usbHandoff, usbHandoff.endpoint == target.endpoint, target.serial == nil {
+                        target.serial = usbHandoff.serial
+                    }
                     pendingForm = target.endpoint == savedWireless?.endpoint ? nil : currentForm
                     try await activateWireless(target, found: try await tools.listedDevices(), updateForm: true)
                     wifiMessage = "已连接 " + (selectedID ?? target.id) + "，可前往投屏控制。"
@@ -757,8 +820,9 @@ final class DeskModel: ObservableObject {
                     wifiMessage = Self.pairingSuccess
                 case .usb:
                     guard let device = selected else { throw DeskError("请先连接并选择一台已授权的 USB 设备。") }
-                    let endpoint = try await tools.switchToWiFi(device, port: usbPort) { self.wifiMessage = $0 }
-                    guard let target = SavedWirelessDevice(id: endpoint) else { throw DeskError("无法读取手机的无线地址。") }
+                    usbHandoff = nil
+                    let target = try await tools.switchToWiFi(device, port: usbPort, enabled: { self.usbHandoff = $0 },
+                                                              progress: { self.wifiMessage = $0 })
                     try await activateWireless(target, found: try await tools.listedDevices(), updateForm: true)
                     defaults.set(usbPort, forKey: "usbPort")
                     wifiMessage = "无线连接已确认。现在可以拔下数据线，前往投屏控制。"
@@ -768,6 +832,11 @@ final class DeskModel: ObservableObject {
             wifiBusy = false
             await scan()
         } catch {
+            var error = error
+            if case WirelessLookupError.unverified = error, let handoff = usbHandoff {
+                usbHandoff = nil
+                error = DeskError("\(handoff.endpoint ?? "这个地址") 连接到的不是刚才用 USB 选择的手机，已停止切换。请确认手机和 Mac 在同一个 Wi-Fi，再重试。")
+            }
             if wifiMethod == .usb, let failure = error as? ADBAddressFailure,
                let parts = WirelessAddress.parts(of: failure.endpoint) {
                 // tcpip already succeeded; retry only the wireless leg.

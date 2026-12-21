@@ -12,7 +12,7 @@ final class AndroidFilesTests: XCTestCase {
     }
 
     func testPathsAndNullSeparatedListing() throws {
-        let records = try PhoneItem.parse(listing + "-rw-rw---- 20 1750000000 3  多行\n文件.txt\0lrwxrwxrwx 4 0 4 link\0", in: .root)
+        let records = try PhoneItem.parse(listing + "-rw-rw---- 20 1750000000 3  多行\n文件.txt\0lrwxrwxrwx 4 0 4 link\0", in: .root).items
         XCTAssertEqual(records.map(\.id), ["a b'c.APK", "下载", " 多行\n文件.txt"])
         XCTAssertTrue(records[0].isAPK)
         XCTAssertTrue(records[1].isFolder)
@@ -31,7 +31,7 @@ final class AndroidFilesTests: XCTestCase {
         let rig = try TestRig()
         defer { rig.clean() }
         let phone = try await client(rig)
-        let records = try PhoneItem.parse(listing, in: .root)
+        let records = try PhoneItem.parse(listing, in: .root).items
         let special = "a'; echo '$HOME"
         try await phone.createFolder(in: .root, name: special)
         try await phone.rename(records[0], to: "改名.apk")
@@ -52,7 +52,7 @@ final class AndroidFilesTests: XCTestCase {
         let rig = try TestRig()
         defer { rig.clean() }
         let phone = try await client(rig)
-        let file = try PhoneItem.parse(listing, in: .root)[0]
+        let file = try PhoneItem.parse(listing, in: .root).items[0]
         let destination = rig.folder.appendingPathComponent("received")
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
@@ -113,7 +113,7 @@ final class AndroidFilesTests: XCTestCase {
         try Data().write(to: local)
         try rig.write("Success\n", to: "install-result")
         try await phone.installAPK(local)
-        let file = try PhoneItem.parse(listing, in: .root)[0]
+        let file = try PhoneItem.parse(listing, in: .root).items[0]
         try await phone.installAPK(file)
         let trace = try rig.trace()
         XCTAssertTrue(trace.contains("-t 2 install -r --user current " + local.path))
@@ -140,9 +140,7 @@ final class AndroidFilesTests: XCTestCase {
         files.query = "apk"
         XCTAssertEqual(files.visible.map(\.id), ["a b'c.APK"])
         XCTAssertTrue(files.selection.isEmpty)
-        files.editor = .text
         files.attach(nil, load: false)
-        XCTAssertNil(files.editor)
         XCTAssertTrue(files.items.isEmpty)
         XCTAssertNil(files.connection)
     }

@@ -20,6 +20,8 @@ struct AndroidDevice: Identifiable, Equatable {
     let kind: ConnectionKind
     var transportID: String? = nil
 
+    // ADB addresses devices by serial, so phones sharing one can't be told apart.
+    static let duplicateState = "duplicate"
     var ready: Bool { state == "device" }
     var stateName: String {
         switch state {
@@ -29,6 +31,7 @@ struct AndroidDevice: Identifiable, Equatable {
         case "recovery": return "恢复模式"
         case "sideload": return "旁加载模式"
         case "bootloader": return "引导模式"
+        case Self.duplicateState: return "序列号重复，请只连接其中一台"
         default: return state
         }
     }
@@ -36,7 +39,7 @@ struct AndroidDevice: Identifiable, Equatable {
     static func parse(_ output: String) -> [AndroidDevice] {
         let lines = output.components(separatedBy: .newlines)
         guard let header = lines.firstIndex(where: { $0.hasPrefix("List of devices attached") }) else { return [] }
-        return lines.dropFirst(header + 1).compactMap { line in
+        let devices = lines.dropFirst(header + 1).compactMap { line -> AndroidDevice? in
             let parts = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             guard parts.count >= 2,
                   ["device", "unauthorized", "authorizing", "offline", "recovery", "sideload", "bootloader", "rescue", "connecting"].contains(parts[1]) else { return nil }
@@ -50,6 +53,12 @@ struct AndroidDevice: Identifiable, Equatable {
             let transport = parts.first { $0.hasPrefix("transport_id:") }
                 .flatMap { UInt64($0.dropFirst("transport_id:".count)) }.map(String.init)
             return AndroidDevice(id: id, state: parts[1], model: label ?? id, kind: kind, transportID: transport)
+        }
+        let uses = Dictionary(grouping: devices, by: \.id)
+        return devices.map { device in
+            guard uses[device.id, default: []].count > 1 else { return device }
+            return AndroidDevice(id: device.id, state: duplicateState, model: device.model,
+                                 kind: device.kind, transportID: device.transportID)
         }
     }
 }

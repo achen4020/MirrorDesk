@@ -6,6 +6,23 @@ struct Toolchain: Equatable {
     let scrcpy: URL?
     var ready: Bool { adb != nil && scrcpy != nil }
 
+    // The part of scrcpy that runs on the phone. Release archives keep it next
+    // to the executable, package managers in the prefix's share folder.
+    var server: URL? {
+        var places = [URL]()
+        if let custom = ProcessInfo.processInfo.environment["SCRCPY_SERVER_PATH"], !custom.isEmpty {
+            places.append(URL(fileURLWithPath: custom))
+        }
+        if let scrcpy {
+            for tool in [scrcpy.resolvingSymlinksInPath(), scrcpy] {
+                let folder = tool.deletingLastPathComponent()
+                places.append(folder.appendingPathComponent("scrcpy-server"))
+                places.append(folder.deletingLastPathComponent().appendingPathComponent("share/scrcpy/scrcpy-server"))
+            }
+        }
+        return places.first { FileManager.default.isReadableFile(atPath: $0.path) }
+    }
+
     static func detect(customFolder: String = "", preferManagedADB: Bool = false) -> Toolchain {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser

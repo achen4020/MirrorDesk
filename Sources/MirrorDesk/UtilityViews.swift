@@ -42,6 +42,8 @@ struct WirelessView: View {
                             Button("设置 ADB") { model.page = .tools }
                         } else if model.active {
                             Text("请先结束当前投屏。").font(.caption).foregroundStyle(Ink.secondary)
+                        } else if model.filesBusy {
+                            Text("请等待手机文件任务完成。").font(.caption).foregroundStyle(Ink.secondary)
                         }
                     }.padding(.top, 3)
                 }.disabled(model.wifiBusy)
@@ -73,8 +75,8 @@ struct WirelessView: View {
                                     Text(device.id + " · " + device.stateName).font(.caption).foregroundStyle(Ink.secondary).textSelection(.enabled)
                                 }
                                 Spacer()
-                                Button("选择设备") { model.select(device.id); model.page = .mirror }.disabled(model.active || model.wifiBusy || !device.ready)
-                                Button("断开") { Task { await model.wirelessAction(disconnect: device) } }.disabled(model.active || model.wifiBusy)
+                                Button("选择设备") { model.select(device.id); model.page = .mirror }.disabled(locked || !device.ready)
+                                Button("断开") { Task { await model.wirelessAction(disconnect: device) } }.disabled(locked)
                             }
                         }
                     }
@@ -104,8 +106,9 @@ struct WirelessView: View {
         case .usb: return "切换到无线"
         }
     }
+    private var locked: Bool { model.active || model.wifiBusy || model.filesBusy || !model.installProgress.isEmpty }
     private var canSubmitWireless: Bool {
-        model.tools.adb != nil && !model.active && !model.wifiBusy
+        model.tools.adb != nil && !locked
             && (model.wifiMethod != .usb || (model.selected?.kind == .usb && model.selected?.ready == true))
     }
     private func submitWireless() {
@@ -138,7 +141,7 @@ struct ToolsView: View {
                     Hairline()
                     tool("adb", path: model.tools.adb, hint: "负责授权、设备识别和无线连接")
                     if !model.engineCompatible {
-                        Text("当前 scrcpy 无法运行或版本过低。请安装官方工具包，或选择 3.0 以上版本。").foregroundStyle(Ink.warning)
+                        Text("当前 scrcpy 无法运行、版本过低或缺少 scrcpy-server。请安装官方工具包，或选择 3.0 以上版本。").foregroundStyle(Ink.warning)
                     }
                 }
                 Panel {
@@ -159,6 +162,9 @@ struct ToolsView: View {
                         }
                         Link("官方下载", destination: EngineInstall.source)
                     }.disabled(locked)
+                    if model.filesBusy {
+                        Text("手机文件任务完成后才能更换工具。").font(.caption).foregroundStyle(Ink.secondary)
+                    }
                     if !model.installProgress.isEmpty {
                         HStack { ProgressView().controlSize(.small); Text(model.installProgress).font(.caption) }
                     }
@@ -178,7 +184,7 @@ struct ToolsView: View {
                 .frame(maxWidth: 1180).frame(maxWidth: .infinity)
         }
     }
-    private var locked: Bool { model.active || model.wifiBusy || model.scanning || !model.installProgress.isEmpty }
+    private var locked: Bool { model.active || model.wifiBusy || model.scanning || model.filesBusy || !model.installProgress.isEmpty }
     private func tool(_ name: String, path: URL?, hint: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: path == nil ? "circle.dashed" : "checkmark.circle")
